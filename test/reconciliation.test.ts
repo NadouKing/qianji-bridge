@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { applyWritePlan, checkWriteScope, main } from "../src/reconcile-cli.ts";
+import { fingerprint } from "../src/fingerprint.ts";
+import { privatePath, writePrivateJson } from "../src/private-files.ts";
 import {
-  billFingerprint, executeJournal, OperationFailure, planHash, planSchema, privatePath, proposeMatches, rulesSchema,
+  executeJournal, OperationFailure, planSchema, proposeMatches, rulesSchema,
   type SourceRecord, type LedgerBill,
 } from "../src/reconciliation.ts";
 import test from "./context.ts";
@@ -49,10 +51,32 @@ test("matching uses net debit, exposes combined candidates and rejects ambiguous
   assert.equal(proposeMatches([source("a", 300, { kind: "退款", direction: "不计收支", status: "退款成功" })], [], rules).rows[0]!.status, "needs_review");
 });
 
-test("private outputs reject nested paths inside a Git checkout", async t => {
+test("receipt fingerprints keep their persisted format", () => {
+  const expected = "a7fc02e7580cd5d6deb0f32f191bdaa5018d7014cdb1af1e2d157acbc1388f8f";
+  assert.equal(fingerprint({ z: [null, true, "fixture"], a: { y: undefined, b: "test", a: 0 } }), expected);
+  assert.equal(fingerprint({ a: { a: 0, b: "test", y: undefined }, z: [null, true, "fixture"] }), expected);
+  assert.equal(fingerprint(plan), "fd3abcde0cd9cc36f060c18ea004420e3c24ff2fb15c673b6d7b405958f412eb");
+});
+
+test("private outputs reject nested and aliased paths inside a Git worktree", async t => {
   const dir = await directory(t);
-  await mkdir(join(dir, ".git"));
-  await assert.rejects(privatePath(join(dir, "new", "report.json")), /outside every Git/);
+  const checkout = join(dir, "checkout");
+  const alias = join(dir, "alias");
+  await mkdir(checkout);
+  await writeFile(join(checkout, ".git"), "gitdir: fixture");
+  await symlink(checkout, alias, "junction");
+  await assert.rejects(privatePath(join(checkout, "new", "report.json")), /outside every Git/);
+  await assert.rejects(writePrivateJson(join(alias, "new", "report.json"), {}), /outside every Git/);
+});
+
+test("private outputs require explicit replacement and preserve the existing file otherwise", async t => {
+  const dir = await directory(t);
+  const path = join(dir, "report.json");
+  await writePrivateJson(path, { version: 1 });
+  await assert.rejects(writePrivateJson(path, { version: 2 }), { code: "EEXIST" });
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { version: 1 });
+  await writePrivateJson(path, { version: 2 }, true);
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { version: 2 });
 });
 
 test("journal resumes confirmed operations but stops on partial or uncertain results without replay", async t => {
@@ -137,7 +161,7 @@ test("durable receipt takes precedence over a stale or missing JSON mirror", asy
     } finally { db.close(); }
     calls++; return {};
   });
-  await writeFile(path, JSON.stringify({ version: 1, hash: planHash(plan), batchId: plan.batchId, operations: [] }));
+  await writeFile(path, JSON.stringify({ version: 1, hash: fingerprint(plan), batchId: plan.batchId, operations: [] }));
   await executeJournal(plan, path, async () => { calls++; return {}; });
   await rm(path);
   await executeJournal(plan, path, async () => { calls++; return {}; });
@@ -149,10 +173,10 @@ test("journal resume validates only unfinished work under its lock", async t => 
   const dir = await directory(t), path = join(dir, "journal.json");
   const before = ledger("101", 3);
   const update = planSchema.parse({ ...plan,
-    expectedBills: [{ billId: "101", hash: billFingerprint(before) }],
+    expectedBills: [{ billId: "101", hash: fingerprint(before) }],
     operations: [{ id: "edit", tool: "update_bills", arguments: { updates: [{ billId: "101", patch: { remark: "reviewed" } }] } }, plan.operations[1]],
   });
-  await writeFile(path, JSON.stringify({ version: 1, hash: planHash(update), batchId: update.batchId,
+  await writeFile(path, JSON.stringify({ version: 1, hash: fingerprint(update), batchId: update.batchId,
     operations: [{ id: "edit", status: "confirmed" }] }));
   const reads: string[] = [], writes: string[] = [];
   const call = async (name: string) => {
@@ -173,7 +197,7 @@ test("journal resume validates only unfinished work under its lock", async t => 
 test("write preflight rejects source changes after review and accepts unchanged fingerprints", async () => {
   const before = ledger("101", 3);
   const update = planSchema.parse({ ...plan,
-    expectedBills: [{ billId: "101", hash: billFingerprint(before) }],
+    expectedBills: [{ billId: "101", hash: fingerprint(before) }],
     operations: [{ id: "edit", tool: "update_bills", arguments: { updates: [{ billId: "101", patch: { remark: "reviewed" } }] } }],
   });
   const call = async (name: string) => name === "get_user_info" ? { user: { id: plan.accountUid } } :

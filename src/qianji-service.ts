@@ -3,7 +3,7 @@ import { inTimeZone, validateTimeZone, timeZone, localTime, localDate, localSeco
 import { randomUUID } from "node:crypto";
 import type { CallToolResult, InputRequiredResult } from "@modelcontextprotocol/server";
 import { OperationJournal, type ExpectedBill } from "./operation-journal.ts";
-import { billFingerprint } from "./reconciliation.ts";
+import { fingerprint } from "./fingerprint.ts";
 import { decodeImageBase64, imageIdentity } from "./attachments.ts";
 import { getCatalogObject, manageCatalog, type CatalogObjectKind, type CatalogCommand } from "./catalog-management.ts";
 import { exportBillPages } from "./bill-export.ts";
@@ -282,22 +282,22 @@ export class MoneyTrackService {
   async verifyDebtCreation(accountId:number,requestId:string,args:Record<string,unknown>,expected:ExpectedBill[],debtId:string,expectedCashBalanceAfter:number) {
     if(!this.operations) throw new AppError("OPERATIONS_NOT_CONFIGURED","尚未配置持久回执");
     return this.withBillAccount(accountId,async account=>{
-      const original=await this.operations!.completedCreation(account.uid,requestId,"manage_debt",{args,expected});
+      const original=await this.operations!.writeAwaitingReview(account.uid,requestId,"manage_debt",{args,expected});
       const command=args.command as Extract<DebtCommand,{action:"create"}>;
       if(!command || command.action!=="create") throw new AppError("DEBT_REVIEW_UNSUPPORTED","仅复核借贷创建，不处理追加、还款、结清或删除");
       const verified=await verifyCreatedDebt(this.financeContext(account),command,debtId,expectedCashBalanceAfter,original.updatedAt);
-      await this.operations!.recordRepeatCreationReview(account.uid,requestId,original,verified,"createdDebtMatched");
+      await this.operations!.recordWriteReview(account.uid,requestId,original,verified,"createdDebtMatched");
       return {operation:await this.operations!.status(account.uid,requestId),...verified};
     });
   }
   async verifyDebtDeletion(accountId:number,requestId:string,args:Record<string,unknown>,expected:ExpectedBill[],cashBalances:Array<{assetId:string;balance:number}>) {
     if(!this.operations) throw new AppError("OPERATIONS_NOT_CONFIGURED","尚未配置持久回执");
     return this.withBillAccount(accountId,async account=>{
-      const original=await this.operations!.completedCreation(account.uid,requestId,"manage_debt",{args,expected});
+      const original=await this.operations!.writeAwaitingReview(account.uid,requestId,"manage_debt",{args,expected});
       const command=args.command as Extract<DebtCommand,{action:"deleteSettled"}>;
       if(!command || command.action!=="deleteSettled") throw new AppError("DEBT_REVIEW_UNSUPPORTED","仅复核已结束的本金循环删除，不处理其他操作");
       const verified=await verifyDeletedDebt(this.financeContext(account),command,cashBalances);
-      await this.operations!.recordRepeatCreationReview(account.uid,requestId,original,verified,"deletedDebtMatched");
+      await this.operations!.recordWriteReview(account.uid,requestId,original,verified,"deletedDebtMatched");
       return {operation:await this.operations!.status(account.uid,requestId),...verified};
     });
   }
@@ -311,16 +311,16 @@ export class MoneyTrackService {
   async deleteUnusedRepeatTask(accountId: number, id: string, expectedVersion: string) {
     return this.withBillAccount(accountId, async account => {
       const task=(await this.loadRepeatTasks(account)).find(row=>String(row.id)===id);
-      if (!task || publicUserId(task.userid)!==account.uid || billFingerprint(task)!==expectedVersion) throw new AppError("REPEAT_VERSION_CONFLICT","周期任务不存在、不属于当前账号或版本已变化");
+      if (!task || publicUserId(task.userid)!==account.uid || fingerprint(task)!==expectedVersion) throw new AppError("REPEAT_VERSION_CONFLICT","周期任务不存在、不属于当前账号或版本已变化");
       const before=await this.scheduleSnapshot(account);
       if (Number(task.count)!==0 || before.bills.some(row=>[cachedBillObject(row).packid,cachedBillObject(row).importpackid].some(value=>Number(task.packid)>0 && String(value)===String(task.packid)))) throw new AppError("REPEAT_TASK_IN_USE","只删除尚未生成账单的周期设置");
       await this.client.deleteRepeatTask(account,id);
       if ((await this.loadRepeatTasks(account)).some(row=>String(row.id)===id)) throw writeConfirmationFailed("周期任务删除未确认");
       await this.syncUnlocked(account);
       const after=await this.scheduleSnapshot(account);
-      const history=(rows:BillRow[])=>rows.map(row=>[row.id,billFingerprint(publicBill(cachedBillObject(row)))]).sort();
+      const history=(rows:BillRow[])=>rows.map(row=>[row.id,fingerprint(publicBill(cachedBillObject(row)))]).sort();
       const balances=(rows:Record<string,unknown>[])=>rows.map(row=>[String(row.id),row.money]).sort();
-      if (billFingerprint(history(before.bills))!==billFingerprint(history(after.bills)) || billFingerprint(balances(before.assets))!==billFingerprint(balances(after.assets))) throw writeConfirmationFailed("删除周期设置期间账单或余额发生变化");
+      if (fingerprint(history(before.bills))!==fingerprint(history(after.bills)) || fingerprint(balances(before.assets))!==fingerprint(balances(after.assets))) throw writeConfirmationFailed("删除周期设置期间账单或余额发生变化");
       return {deleted:true,id};
     });
   }
@@ -374,7 +374,7 @@ export class MoneyTrackService {
         const after = cachedBillObject(confirmed);
         const stable = (bill: Record<string, unknown>) => {
           const { imageUrls: _images, updateTime: _time, ...fields } = publicBill(bill);
-          return billFingerprint(fields);
+          return fingerprint(fields);
         };
         if (JSON.stringify(after.images ?? []) !== JSON.stringify(images) || stable(raw) !== stable(after)) throw writeConfirmationFailed("附件或原账单字段未核验通过，请查询原请求及账单");
         return publicBill(after);
@@ -435,12 +435,12 @@ export class MoneyTrackService {
   async verifyFutureRepeatCreation(accountId:number,requestId:string,args:Record<string,unknown>,expected:ExpectedBill[],taskId:string) {
     if(!this.operations) throw new AppError("OPERATIONS_NOT_CONFIGURED","尚未配置持久回执");
     return this.withBillAccount(accountId,async account=>{
-      const original=await this.operations!.completedCreation(account.uid,requestId,"create_repeat_task",{args,expected});
+      const original=await this.operations!.writeAwaitingReview(account.uid,requestId,"create_repeat_task",{args,expected});
       const input=args as unknown as RepeatTaskInput;
       if(input.startDate<=localDate(this.now()/1000)) throw new AppError("REPEAT_REVIEW_UNSUPPORTED","只复核尚未到起始自然日的周期创建");
       const data:Record<string,unknown>={start:input.startDate,end:null,time:input.timeOfDay,repeat:repeatSchedule(input.schedule),bookid:input.bookId,fromid:input.fromAssetId,
         ...(input.targetAssetId?{targetid:input.targetAssetId}:{}),...(input.categoryId?{cateid:input.categoryId}:{}),money:storedBillMoney(input.money,billAdjustment(input.money,input.fee??0,0)),fee:input.fee??0,remark:input.remark,tags:[],images:[]};
-      const comparable=(task:Record<string,unknown>)=>{const {id:_id,count:_count,...rest}=publicRepeatTask(task);return billFingerprint(rest);};
+      const comparable=(task:Record<string,unknown>)=>{const {id:_id,count:_count,...rest}=publicRepeatTask(task);return fingerprint(rest);};
       const wanted=comparable({id:taskId,type:input.type,status:1,count:0,data});
       const matches=(await this.loadRepeatTasks(account)).filter(task=>publicUserId(task.userid)===account.uid && Number(task.count)===0 && Number(task.createtime)>=original.updatedAt-60 && Number(task.createtime)<=original.updatedAt+5 && comparable(task)===wanted);
       if(matches.length!==1 || String(matches[0]!.id)!==taskId) throw new AppError("REPEAT_REVIEW_MISMATCH","未唯一匹配原请求时间窗内的未执行周期设置");
@@ -448,8 +448,8 @@ export class MoneyTrackService {
       await this.syncUnlocked(account);
       const rows=await this.store.listBills(account.id,{limit:BILL_SCAN_LIMIT});
       if(Number(task.packid)<=0 || rows.some(row=>[cachedBillObject(row).packid,cachedBillObject(row).importpackid].some(value=>String(value)===String(task.packid)))) throw new AppError("REPEAT_REVIEW_UNSUPPORTED","任务关联不明确或已经生成账单，不能仅凭设置解除门禁");
-      const verified={...publicRepeatTask(task),version:billFingerprint(task),generatedBillIds:[]};
-      await this.operations!.recordRepeatCreationReview(account.uid,requestId,original,verified);
+      const verified={...publicRepeatTask(task),version:fingerprint(task),generatedBillIds:[]};
+      await this.operations!.recordWriteReview(account.uid,requestId,original,verified,"unexecutedFutureTaskMatched");
       return {operation:await this.operations!.status(account.uid,requestId),task:verified};
     });
   }
@@ -526,7 +526,7 @@ export class MoneyTrackService {
 
   async getUserInfo(accountId: number): Promise<Record<string, unknown>> {
     return this.withAccount(accountId, async (account) =>
-      publicUser(await this.loadUserWithCurrencyConfig(account), this.store, account.id, this.now()),
+      publicUser(await this.loadUserWithCurrencyConfig(account), this.now()),
     );
   }
 
@@ -545,7 +545,7 @@ export class MoneyTrackService {
   /** 直接查询完整周期任务设置，不从历史账单猜测当前是否启用。 */
   async listRepeatTasks(accountId: number): Promise<Record<string, unknown>[]> {
     return this.withAccount(accountId, async (account) =>
-      (await this.loadRepeatTasks(account)).map(task => ({...publicRepeatTask(task), version: billFingerprint(task)})));
+      (await this.loadRepeatTasks(account)).map(task => ({...publicRepeatTask(task), version: fingerprint(task)})));
   }
 
   async createRepeatTask(accountId: number, input: RepeatTaskInput) {
@@ -569,7 +569,7 @@ export class MoneyTrackService {
     return this.withBillAccount(accountId, async account => {
       const old = (await this.loadRepeatTasks(account)).find(task => task.id === normalizeBillId(taskId));
       if (!old) throw new AppError("REPEAT_TASK_NOT_FOUND", "周期任务不存在", 404);
-      if (billFingerprint(old) !== expectedVersion) throw new AppError("REPEAT_VERSION_CONFLICT", "周期任务已变化，请重新查询");
+      if (fingerprint(old) !== expectedVersion) throw new AppError("REPEAT_VERSION_CONFLICT", "周期任务已变化，请重新查询");
       if (![0, 1].includes(Number(old.status)) || ![0, 1, 2, 3, 5].includes(Number(old.type))) throw new AppError("REPEAT_TYPE_UNSUPPORTED", "当前任务状态或类型不支持修改");
       if (!Object.keys(patch).length) throw new AppError("INVALID_REPEAT_PATCH", "修改内容不能为空");
       const data = {...old.data as Record<string, unknown>};
@@ -609,13 +609,13 @@ export class MoneyTrackService {
   private async confirmRepeatChange(account: QianjiAccount, id: string, type: number, data: Record<string, unknown>, before: Awaited<ReturnType<MoneyTrackService["scheduleSnapshot"]>>, old?: Record<string, unknown>): Promise<Record<string, unknown> & {version: string; generatedBillIds: string[]}> {
     const task = (await this.loadRepeatTasks(account)).find(task => task.id === id);
     if (!task) throw writeConfirmationFailed("周期写入后未查到任务");
-    const comparable = (task: Record<string, unknown>) => {const {count: _count, ...rest} = publicRepeatTask(task); return billFingerprint(rest);};
+    const comparable = (task: Record<string, unknown>) => {const {count: _count, ...rest} = publicRepeatTask(task); return fingerprint(rest);};
     if (comparable(task) !== comparable({id, type, status: old?.status ?? task.status, data}) || (old && String(old.packid) !== String(task.packid))) throw writeConfirmationFailed("周期字段或历史关联编号不一致");
     await this.syncUnlocked(account);
     const afterBills = await this.store.listBills(account.id, {limit: BILL_SCAN_LIMIT});
     const map = new Map(afterBills.map(row => [row.id, row]));
     for (const row of before.bills) {
-      if (!map.has(row.id) || billFingerprint(publicBill(cachedBillObject(row))) !== billFingerprint(publicBill(cachedBillObject(map.get(row.id)!)))) throw writeConfirmationFailed("周期操作期间历史账单发生变化，请核对");
+      if (!map.has(row.id) || fingerprint(publicBill(cachedBillObject(row))) !== fingerprint(publicBill(cachedBillObject(map.get(row.id)!)))) throw writeConfirmationFailed("周期操作期间历史账单发生变化，请核对");
     }
     const beforeIds = new Set(before.bills.map(row => row.id));
     const created = afterBills.filter(row => !beforeIds.has(row.id)).map(cachedBillObject);
@@ -638,7 +638,7 @@ export class MoneyTrackService {
       if (!from || !to || Number(to.money) !== decimalAdd(Number(from.money), delta.get(assetId) ?? 0)) throw writeConfirmationFailed("周期操作后账户余额未核验通过");
     }
     await this.store.invalidateCatalogCache(account.id, "assets", "");
-    return {...publicRepeatTask(task), version: billFingerprint(task), generatedBillIds: created.filter(bill => Number(task.packid) > 0 && [bill.packid, bill.importpackid].some(value => String(value) === String(task.packid))).map(bill => String(bill.id))};
+    return {...publicRepeatTask(task), version: fingerprint(task), generatedBillIds: created.filter(bill => Number(task.packid) > 0 && [bill.packid, bill.importpackid].some(value => String(value) === String(task.packid))).map(bill => String(bill.id))};
   }
 
   private async loadRepeatTasks(account: QianjiAccount): Promise<Record<string, unknown>[]> {
@@ -1406,7 +1406,7 @@ export class MoneyTrackService {
       for (const billId of ids) {
         const row = await this.store.getBill(account.id, billId);
         const bill = row ? publicBill(cachedBillObject(row)) : null;
-        results.push({ billId, bill, fingerprint: bill === null ? null : billFingerprint(bill) });
+        results.push({ billId, bill, fingerprint: bill === null ? null : fingerprint(bill) });
       }
       return {
         results,
@@ -3586,13 +3586,7 @@ export class MoneyTrackService {
   }
 }
 
-/** 构造公开用户资料；本地历史写入计数不再是业务限制。 */
-async function publicUser(
-  user: Record<string, unknown>,
-  store: DataStore,
-  accountId: number,
-  nowMs: number,
-): Promise<Record<string, unknown>> {
+function publicUser(user: Record<string, unknown>, nowMs: number): Record<string, unknown> {
   const vip = isVip(user, nowMs);
   const result: Record<string, unknown> = {
     id: String(user.id),
@@ -4095,10 +4089,16 @@ function invalidCursor(error: unknown): AppError {
   return new AppError("INVALID_CURSOR", "账单分页游标无效");
 }
 
+function decodeCursorJson(cursor: string, prefix: "c_" | "c3_"): unknown {
+  const encoded = cursor.slice(prefix.length);
+  if (!cursor.startsWith(prefix) || cursor.length > MAX_BILL_CURSOR_LENGTH ||
+      encoded.length % 2 !== 0 || !/^[0-9a-f]+$/.test(encoded)) throw new Error();
+  return JSON.parse(Buffer.from(encoded, "hex").toString("utf8"));
+}
+
 function decodeAdvancedCursor(cursor: string, accountId: number): AdvancedCursorPayload {
   try {
-    if (cursor.length > MAX_BILL_CURSOR_LENGTH) throw new Error();
-    const value = JSON.parse(Buffer.from(cursor.slice(3), "hex").toString("utf8")) as Partial<AdvancedCursorPayload>;
+    const value = decodeCursorJson(cursor, "c3_") as Partial<AdvancedCursorPayload>;
     if (
       value.v !== 3 ||
       value.accountId !== accountId ||
@@ -4115,11 +4115,7 @@ function decodeAdvancedCursor(cursor: string, accountId: number): AdvancedCursor
 /** 解码并完整校验分页游标，防止跨账号或非法筛选状态复用。 */
 function decodeCursor(cursor: string, accountId: number): CursorPayload {
   try {
-    if (cursor.length > MAX_BILL_CURSOR_LENGTH) throw new Error();
-    // PAT 认证是信任边界，游标无需签名，但必须锁定账号并逐字段校验查询范围。
-    const encoded = cursor.startsWith("c_") ? cursor.slice(2) : cursor;
-    const encoding = cursor.startsWith("c_") ? "hex" : "base64url";
-    const value = JSON.parse(Buffer.from(encoded, encoding).toString("utf8")) as Partial<CursorPayload>;
+    const value = decodeCursorJson(cursor, "c_") as Partial<CursorPayload>;
     if (
       value.v !== 2 ||
       value.accountId !== accountId ||

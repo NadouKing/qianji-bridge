@@ -1,3 +1,5 @@
+import type { CallToolResult } from "@modelcontextprotocol/server";
+
 /** 可安全跨越 MCP 信任边界返回的稳定应用错误。 */
 export class AppError extends Error {
   readonly code: string;
@@ -21,6 +23,15 @@ export function safeError(error: unknown): AppError {
   return error instanceof AppError
     ? error
     : new AppError("INTERNAL_ERROR", "服务暂时不可用", 500);
+}
+
+/** 将未知异常转换为不泄露内部信息的 MCP 工具错误。 */
+export function errorToolResult(error: unknown): CallToolResult {
+  const safe = safeError(error);
+  return {
+    isError: true,
+    content: [{ type: "text", text: JSON.stringify({ error: { code: safe.code, message: safe.message } }) }],
+  };
 }
 
 /** Read the stable error code from a tool result or a stored receipt. */

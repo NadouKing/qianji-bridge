@@ -12,7 +12,7 @@
 bun -e "import { randomBytes } from 'node:crypto'; console.log('mt_pat_' + randomBytes(32).toString('hex'))"
 ```
 
-请立即保存输出结果，服务不会自动显示或找回这枚 PAT。
+请将生成的 PAT 存入私人的凭据存储，再用于服务启动配置。
 
 ### 2. 启动服务
 
@@ -39,7 +39,6 @@ QIANJI_MCP_PUBLIC_URL='http://127.0.0.1:3000' bun run start
 
 默认仅监听本机，SQLite 文件为 `data/qianji.db`。保持服务进程运行，再连接 AI 客户端。
 
-
 ### 也可以使用 Docker
 
 在仓库根目录构建本 fork 的代码：
@@ -60,14 +59,12 @@ docker run --rm --name qianji-bridge \
 
 绑定页面也必须通过该公开地址访问。`POST /connect` 优先校验 `Origin`，缺失时校验 `Referer` 是否与该公开地址同源，同时拒绝 `Sec-Fetch-Site` 标记的跨站请求；反向代理应保留这些来源头，无来源头的客户端仍须提供有效的一次性 `ticket`。
 
-主分支合并后，现有工作流会构建并推送以下镜像标签；未合并的 PR 请使用上面的本地构建：
+面向 `main` 的 PR 会构建 Linux amd64 镜像以验证变更。只有 `main` 推送时才会向 GHCR 发布以下镜像标签。
 
 ```text
 ghcr.io/nadouking/qianji-bridge:latest
 ghcr.io/nadouking/qianji-bridge:<7-character-commit-id>
 ```
-
-
 
 ### 3. 连接 AI 客户端
 
@@ -95,7 +92,7 @@ MCP Client 必须支持配置自定义 `Authorization` Header。
 
 密码会在浏览器内转换为 UTF-8 小写 MD5，Bun 服务不会收到明文密码。
 
-绑定完成后可继续查询。若登录失效时存在未确认写入，重新连接后先查询原请求和实际状态，再按[使用说明](usage.md)处理。
+绑定完成后可继续查询。账号重连和未确认写入的处理流程见[使用说明](usage.md#核对与写入)。
 
 ## 配置
 
@@ -114,13 +111,13 @@ MCP Client 必须支持配置自定义 `Authorization` Header。
 
 ### 可选持久写入回执
 
-同一钱迹 UID 的所有 PAT 必须共用一个仓库外的回执目录。回执使用每账号独立的 SQLite 文件，部署仅支持单机本地文件系统。完整备份目录。身份管理和 `refresh_cache` 沿用原调用方式。未启用时，业务工具收到 `requestId` 或 `expectedBills` 会返回 `OPERATIONS_NOT_CONFIGURED`。客户端的参数、状态与恢复流程见[使用说明](usage.md#稳定请求号附件和对象版本)。
+同一钱迹 UID 的所有 PAT 必须共用一个仓库外的回执目录。回执使用每账号独立的 SQLite 文件，部署仅支持单机本地文件系统。备份整个目录。客户端的参数、状态与恢复流程见[使用说明](usage.md#稳定请求号附件和对象版本)。
 
 ### 数据库
 
 数据库是服务内部保存登录令牌、账号绑定、同步进度和账单缓存的地方，不是交给 AI 的 Excel 账单。
 
-默认 SQLite 就是一个本地数据库文件，无需额外安装数据库。个人使用可保持默认配置；PostgreSQL / MySQL 是部署时的可选替代方案，不影响“把 Excel 交给 AI 核对”的流程。
+默认 SQLite 就是一个本地数据库文件，无需额外安装数据库。个人使用可保持默认配置。PostgreSQL 和 MySQL 为可选后端。
 
 外部数据库支持：
 
@@ -147,7 +144,6 @@ https://qianjiga.litangkj.com
 ```
 
 服务不会自动切换线路。
-
 
 ### 升级与回退
 

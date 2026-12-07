@@ -1,9 +1,9 @@
 import type { DataStore, QianjiAccount, BillRow } from "./data-store.ts";
 import type { QianjiClient } from "./qianji-client.ts";
 import { AppError } from "./errors.ts";
-import { billFingerprint } from "./reconciliation.ts";
+import { fingerprint } from "./fingerprint.ts";
 import { createBillId, inspectWriteResult, requireNonnegativeMoney, requirePositiveMoney, normalizeBookId, normalizeRequiredAssetId, publicUserId } from "./bill-rules.ts";
-import { decimalAdd, decimalSubtract } from "./decimal.ts";
+import { decimalAdd } from "./decimal.ts";
 import { cachedBillObject, publicBill, publicDebtAccount, publicAssetCurrency, categoryChildren } from "./qianji-mappers.ts";
 import { validDate } from "./repeat-tasks.ts";
 import { localDate } from "./time.ts";
@@ -28,7 +28,7 @@ function owned(row: Row | undefined, account: QianjiAccount): asserts row is Row
   if (!row || publicUserId(row.userid) !== account.uid) throw new AppError("FINANCE_OWNER_MISMATCH", "仅支持当前账号自有对象");
 }
 function version(row: Row, expected: string) {
-  if (billFingerprint(row) !== expected) throw new AppError("FINANCE_VERSION_CONFLICT", "对象已变化，请重新读取后审核");
+  if (fingerprint(row) !== expected) throw new AppError("FINANCE_VERSION_CONFLICT", "对象已变化，请重新读取后审核");
 }
 function confirmed(condition: unknown, message: string): asserts condition {
   if (!condition) throw new AppError("WRITE_CONFIRMATION_FAILED", message + "，查询原请求及实际状态，不重发");
@@ -44,7 +44,7 @@ async function allDebts({client,account}: FinanceContext) {
 export async function debtDetails(ctx: FinanceContext, id: string) {
   const row = (await allDebts(ctx)).find(row => String(row.id) === id);
   owned(row,ctx.account);
-  return {debt: publicDebtAccount(row,await ctx.baseCurrency()), version: billFingerprint(row)};
+  return {debt: publicDebtAccount(row,await ctx.baseCurrency()), version: fingerprint(row)};
 }
 /** Read-only reconciliation of a completed create call, not a retry or balance repair. */
 export async function verifyCreatedDebt(ctx:FinanceContext,command:Extract<DebtCommand,{action:"create"}>,debtId:string,expectedCashBalanceAfter:number,completedAt:number) {
@@ -60,7 +60,7 @@ export async function verifyCreatedDebt(ctx:FinanceContext,command:Extract<DebtC
   if(related.length!==1 || !bill || publicUserId(bill.userid)!==ctx.account.uid || String(bill.assetid)!==debtId || String(bill.bookid)!==command.bookId || Number(bill.type)!==(sign<0?6:7) || String(bill[sign<0?"targetid":"fromid"])!==command.cashAssetId || Number(bill.money)!==command.money || bill.remark!==command.remark) throw new AppError("DEBT_REVIEW_MISMATCH","起始本金账单关系或内容不唯一匹配");
   const asset=await cash(ctx,command.cashAssetId,await ctx.client.listAssets(ctx.account,true));
   if(Number(asset.money)!==expectedCashBalanceAfter) throw new AppError("DEBT_REVIEW_MISMATCH","资金余额与调用方已核对的预期不一致");
-  return {debt:publicDebtAccount(row,baseCurrency),version:billFingerprint(row),billIds:[String(bill.id)],cashBalanceAfter:expectedCashBalanceAfter};
+  return {debt:publicDebtAccount(row,baseCurrency),version:fingerprint(row),billIds:[String(bill.id)],cashBalanceAfter:expectedCashBalanceAfter};
 }
 export async function verifyDeletedDebt(ctx:FinanceContext,command:Extract<DebtCommand,{action:"deleteSettled"}>,cashBalances:Array<{assetId:string;balance:number}>) {
   if(command.action!=="deleteSettled" || !command.billIds.length || !cashBalances.length || new Set(cashBalances.map(row=>row.assetId)).size!==cashBalances.length) throw new AppError("DEBT_REVIEW_UNSUPPORTED","需要原删除范围及独立核对的资金余额");
@@ -88,7 +88,7 @@ async function cash(ctx: FinanceContext, id: string, assets: Row[]) {
 async function bills(ctx: FinanceContext) { return ctx.store.listBills(ctx.account.id,{limit: 1_000_000_000}); }
 function preserveHistory(before: BillRow[], after: BillRow[]) {
   const index = new Map(after.map(row=>[row.id,row]));
-  for (const row of before) confirmed(index.has(row.id) && billFingerprint(publicBill(cachedBillObject(index.get(row.id)!))) === billFingerprint(publicBill(cachedBillObject(row))), "操作期间历史账单发生变化");
+  for (const row of before) confirmed(index.has(row.id) && fingerprint(publicBill(cachedBillObject(index.get(row.id)!))) === fingerprint(publicBill(cachedBillObject(row))), "操作期间历史账单发生变化");
 }
 function verifyBalances(before: Row[], after: Row[], delta: Map<string,number>) {
   for (const row of before) {
@@ -137,17 +137,17 @@ export async function manageDebt(ctx: FinanceContext, command: DebtCommand) {
     const afterAssets=await client.listAssets(account,true);
     verifyBalances(assets.filter(row=>String(row.id)!==id),afterAssets,deletionDelta);
     await store.invalidateCatalogCache(account.id,"assets","");
-    return {deleted:true,id,deletedBillIds:[...approved],debt:publicDebtAccount(old!,"CNY"),version:billFingerprint(old!),billIds:[],cashBalanceEffects:[...deletionDelta].map(([assetId,delta])=>({assetId,delta,balanceBefore:Number(assets.find(row=>String(row.id)===assetId)!.money),balanceAfter:Number(afterAssets.find(row=>String(row.id)===assetId)!.money)}))};
+    return {deleted:true,id,deletedBillIds:[...approved],debt:publicDebtAccount(old!,"CNY"),version:fingerprint(old!),billIds:[],cashBalanceEffects:[...deletionDelta].map(([assetId,delta])=>({assetId,delta,balanceBefore:Number(assets.find(row=>String(row.id)===assetId)!.money),balanceAfter:Number(afterAssets.find(row=>String(row.id)===assetId)!.money)}))};
   }
   if (command.action==="finish") {
     if (Number(old!.money)!==0 || !validDate(command.endDate) || command.endDate < String(object(old!.loan).startdate)) throw new AppError("DEBT_NOT_SETTLED","本金未归零或结清日期无效");
     await client.finishDebt(account,command.debtId,command.endDate);
     const after=(await allDebts(ctx)).find(row=>String(row.id)===command.debtId);
-    confirmed(after && Number(after.status)===1 && Number(after.money)===0 && billFingerprint(after.loan)===billFingerprint(old!.loan),"借贷结清字段未确认");
+    confirmed(after && Number(after.status)===1 && Number(after.money)===0 && fingerprint(after.loan)===fingerprint(old!.loan),"借贷结清字段未确认");
     await ctx.sync(); preserveHistory(beforeBills,await bills(ctx));
     verifyBalances(assets.filter(row=>String(row.id)!==command.debtId),await client.listAssets(account,true),new Map());
     await store.invalidateCatalogCache(account.id,"assets","");
-    return {debt: publicDebtAccount(after,"CNY"),version:billFingerprint(after),billIds:[]};
+    return {debt: publicDebtAccount(after,"CNY"),version:fingerprint(after),billIds:[]};
   }
   await book(ctx,command.bookId); await cash(ctx,command.cashAssetId,assets);
   const borrow=command.action==="create" ? command.direction==="borrowed" : Number(old!.stype)===51;
@@ -201,7 +201,7 @@ export async function manageDebt(ctx: FinanceContext, command: DebtCommand) {
   if (command.action==="create") confirmed(loan.startdate===command.startDate && String(loan.enddate??"")===(command.endDate??""),"借贷日期未确认");
   verifyBalances(assets,await client.listAssets(account,true),new Map([[command.cashAssetId,cashDelta],[debtId,debtDelta]]));
   await store.invalidateCatalogCache(account.id,"assets","");
-  return {debt:publicDebtAccount(debt,"CNY"),version:billFingerprint(debt),billIds:rows.map(row=>String(row.id))};
+  return {debt:publicDebtAccount(debt,"CNY"),version:fingerprint(debt),billIds:rows.map(row=>String(row.id))};
 }
 
 /** Integer cents keep every allocation exact, including the explicitly chosen remainder. */
@@ -219,7 +219,7 @@ export function publicInstallment(row: Row) {
   const data=object(row.data);
   return {id:String(row.id),name:String(row.name),assetId:String(row.assetid),status:Number(row.status),type:Number(row.type),startTime:Number(row.starttime),periods:Number(row.totalcount),completedPeriods:Number(row.count),
     totalPrincipal:Number(row.totalmoney),totalFee:Number(row.totalfee),remainingPrincipal:Number(row.money),remainingFee:Number(row.fee),categoryId:String(data.cateid),remark:String(data.remark??""),
-    feeMethod:String(data.feetype??"ave"),remainder:String(data.lefttype),includeInStatistics:row.incount===1,feeInStatistics:data.feeincount===1,version:billFingerprint(row)};
+    feeMethod:String(data.feetype??"ave"),remainder:String(data.lefttype),includeInStatistics:row.incount===1,feeInStatistics:data.feeincount===1,version:fingerprint(row)};
 }
 export async function manageInstallment(ctx: FinanceContext, command: InstallmentCommand) {
   const {client,account,store}=ctx;
@@ -251,7 +251,7 @@ export async function manageInstallment(ctx: FinanceContext, command: Installmen
     const current=(await client.listInstallments(account)).find(row=>String(row.id)===id);
     confirmed(current && Number(current.incount)===Number(command.includeInStatistics) && Number(object(current.data).feeincount??0)===Number(command.feeInStatistics),"分期统计开关未确认");
     const stable=(row:Row)=>{const {incount:_i,updatetime:_u,...rest}=row;const {feeincount:_f,...data}=object(rest.data);return {...rest,data};};
-    confirmed(billFingerprint(stable(current))===billFingerprint(stable(old!)),"配置分期时其他字段发生变化");
+    confirmed(fingerprint(stable(current))===fingerprint(stable(old!)),"配置分期时其他字段发生变化");
   } else {
     if (Number(old!.count)!==0 || object(old!.data).prepay || beforeBills.some(row=>[cachedBillObject(row).packid,cachedBillObject(row).importpackid].some(value=>Number(old!.packid)>0 && String(value)===String(old!.packid)))) throw new AppError("INSTALLMENT_IN_USE","仅删除尚未生成账单或提前还款的分期设置");
     await client.deleteInstallment(account,id);

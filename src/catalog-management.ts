@@ -1,7 +1,7 @@
 import type { DataStore, QianjiAccount } from "./data-store.ts";
 import type { QianjiClient } from "./qianji-client.ts";
 import { AppError } from "./errors.ts";
-import { billFingerprint } from "./reconciliation.ts";
+import { fingerprint } from "./fingerprint.ts";
 import { publicBook, publicAssetGroups, publicTagGroup, cachedBillObject, categoryChildren } from "./qianji-mappers.ts";
 import { requireNonnegativeMoney, publicUserId } from "./bill-rules.ts";
 import { parseQianjiJson } from "./qianji-client.ts";
@@ -26,7 +26,7 @@ const idOf = (row: Record<string, unknown>, kind: CatalogObjectKind) => String(r
 function publicObject(row: Record<string, unknown>, kind: CatalogObjectKind, includeBalances = false, baseCurrency = "") {
   const object = kind === "book" ? publicBook(row) : kind === "tagGroup" ? publicTagGroup(row) :
     (publicAssetGroups([row], includeBalances, baseCurrency, Date.now())[0]!.children as Record<string, unknown>[])[0]!;
-  return { object, version: billFingerprint(row) };
+  return { object, version: fingerprint(row) };
 }
 function owned(row: Record<string, unknown>, account: QianjiAccount) {
   if (publicUserId(row.userid) !== account.uid) throw new AppError("CATALOG_OWNER_MISMATCH", "仅支持管理当前账号拥有的对象");
@@ -49,7 +49,7 @@ export async function manageCatalog(client: QianjiClient, store: DataStore, acco
   const old = id === undefined ? undefined : before.find(row => idOf(row, kind) === id);
   if (id !== undefined) {
     if (!old || id === "-1" || id === "") throw new AppError("CATALOG_OBJECT_NOT_FOUND", "对象不存在或不支持修改默认对象");
-    if (!("expectedVersion" in command) || command.expectedVersion !== billFingerprint(old)) throw new AppError("CATALOG_VERSION_CONFLICT", "目录对象已变化，请重新读取版本");
+    if (!("expectedVersion" in command) || command.expectedVersion !== fingerprint(old)) throw new AppError("CATALOG_VERSION_CONFLICT", "目录对象已变化，请重新读取版本");
     owned(old, account);
   }
   if ("name" in command && command.name !== undefined && before.some(row => row.name === command.name && idOf(row, kind) !== id)) throw new AppError("CATALOG_NAME_EXISTS", "同名对象已存在，请使用现有对象或明确其他名称");
@@ -139,7 +139,7 @@ export async function manageCatalog(client: QianjiClient, store: DataStore, acco
     }
     const candidates = id ? after.filter(row => idOf(row, kind) === id) : after.filter(row => !before.some(old => idOf(old, kind) === idOf(row, kind)));
     const found = candidates[0];
-    if (candidates.length !== 1 || !found || Object.entries(expected).some(([key, value]) => billFingerprint(found[key] ?? null) !== billFingerprint(value ?? null))) {
+    if (candidates.length !== 1 || !found || Object.entries(expected).some(([key, value]) => fingerprint(found[key] ?? null) !== fingerprint(value ?? null))) {
       throw new AppError("WRITE_CONFIRMATION_FAILED", "目录写入回读不一致，请核实原请求，不重发");
     }
     return publicObject(found, kind, kind === "asset", kind === "asset" && !found.currency ? await baseCurrency() : "");

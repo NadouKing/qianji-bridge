@@ -3,8 +3,8 @@ import test from "./context.ts";
 import { Store } from "../src/data-store.ts";
 import { QianjiClient } from "../src/qianji-client.ts";
 import { debtDetails, manageDebt, manageInstallment, installmentAllocation, verifyCreatedDebt, verifyDeletedDebt, type FinanceContext } from "../src/linked-finance.ts";
-import { billFingerprint } from "../src/reconciliation.ts";
-import { decimalAdd, decimalSubtract } from "../src/decimal.ts";
+import { fingerprint } from "../src/fingerprint.ts";
+import { decimalAdd } from "../src/decimal.ts";
 
 function fixture() {
   const store=new Store(":memory:"),pat=store.createPat("test",null),account=store.bindPat(pat.id,"1","test","test");
@@ -106,10 +106,10 @@ test("installment allocations conserve cents and future settings can be configur
 test("installment edits refuse stale versions and deletion of executed plans",async t=>{
   const f=fixture();t.after(()=>f.store.close());
   await manageInstallment(f.ctx,{action:"create",name:"fixture",assetId:"11",bookId:"20",categoryId:"30",money:10,fee:0,periods:2,time:1800000000,feeMethod:"average",remainder:"first",remark:"fixture"});
-  const row=f.tasks[0]!,oldVersion=billFingerprint(row);row.count=1;
+  const row=f.tasks[0]!,oldVersion=fingerprint(row);row.count=1;
   const count=f.writes;
   await assert.rejects(manageInstallment(f.ctx,{action:"deleteUnused",id:String(row.id),expectedVersion:oldVersion}),/已变化/);
-  await assert.rejects(manageInstallment(f.ctx,{action:"deleteUnused",id:String(row.id),expectedVersion:billFingerprint(row)}),/仅删除/);
+  await assert.rejects(manageInstallment(f.ctx,{action:"deleteUnused",id:String(row.id),expectedVersion:fingerprint(row)}),/仅删除/);
   assert.equal(f.writes,count);
 });
 

@@ -18,7 +18,7 @@ import {
   type AuthenticatedPat,
 } from "./auth.ts";
 import type { DataStore, PatRecord } from "./data-store.ts";
-import { AppError, safeError } from "./errors.ts";
+import { AppError, errorToolResult } from "./errors.ts";
 import {
   isCurrencySymbol,
   MAX_JAVA_LONG_ID_LENGTH,
@@ -2142,14 +2142,5 @@ function issueConnectionLink(
     url,
     expiresAt: Math.floor(bindingTicket.expiresAtMs / 1000),
     message: `钱迹绑定链接已生成：[点击绑定钱迹](${url})\n\n有效期至 **${expiryTime}（北京时间）**，只能使用一次！\n\n若链接被内置浏览器拦截，请复制以下完整地址到系统浏览器：\n\n\`\`\`\n${url}\n\`\`\``,
-  };
-}
-
-/** 将未知异常转换为不泄露内部信息的 MCP 工具错误。 */
-function errorToolResult(error: unknown): CallToolResult {
-  const safe = safeError(error);
-  return {
-    isError: true,
-    content: [{ type: "text", text: JSON.stringify({ error: { code: safe.code, message: safe.message } }) }],
   };
 }

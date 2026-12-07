@@ -1115,7 +1115,6 @@ test("上游失败与写后确认失败仍返回原业务错误", async (t) => {
   const { store, accountId, account } = setup();
   t.after(() => store.close());
   const now = Date.UTC(2026, 7, 12, 4);
-  const today = "2026-08-12";
   cacheWriteContext(store, account, { id: account.uid, viptype: -1, vipstart: 0, vipend: 0 }, ["tag-1"], now);
   const failed = new MoneyTrackService(
     store,
@@ -1526,10 +1525,16 @@ test("list_bills 游标自包含筛选条件和默认页大小", async (t) => {
   assert.equal(typeof first.nextCursor, "string");
   assert.match(first.nextCursor!, /^c_[a-f0-9]+$/);
   const legacyCursor = Buffer.from(first.nextCursor!.slice(2), "hex").toString("base64url");
-  assert.deepEqual(
-    (await service.listBills(accountId, { cursor: legacyCursor })).bills.map(({ id }) => id),
-    (await service.listBills(accountId, { cursor: first.nextCursor! })).bills.map(({ id }) => id),
+  await assert.rejects(
+    service.listBills(accountId, { cursor: legacyCursor }),
+    (error) => error instanceof AppError && error.code === "INVALID_CURSOR",
   );
+  for (const suffix of ["a", "gg"]) {
+    await assert.rejects(
+      service.listBills(accountId, { cursor: first.nextCursor! + suffix }),
+      (error) => error instanceof AppError && error.code === "INVALID_CURSOR",
+    );
+  }
   const second = await service.listBills(accountId, { cursor: first.nextCursor! });
   assert.equal(second.bills.length, 5);
   assert.equal(second.nextCursor, null);
@@ -1539,18 +1544,14 @@ test("list_bills 游标自包含筛选条件和默认页大小", async (t) => {
     service.listBills(accountId, { cursor: first.nextCursor!, type: 0 }),
     (error) => error instanceof AppError && error.code === "INVALID_CURSOR_ARGUMENTS",
   );
-  const invalidCursor = Buffer.from(JSON.stringify({
-    v: 2,
-    accountId,
-    time: matching[0]!.time,
-    id: matching[0]!.id,
-    assetId: 3,
-    limit: 20,
-  })).toString("base64url");
-  await assert.rejects(
-    service.listBills(accountId, { cursor: invalidCursor }),
-    (error) => error instanceof AppError && error.code === "INVALID_CURSOR",
-  );
+  const payload = JSON.parse(Buffer.from(first.nextCursor!.slice(2), "hex").toString("utf8")) as Record<string, unknown>;
+  for (const patch of [{ assetId: 3 }, { accountId: accountId + 1 }]) {
+    const invalidCursor = "c_" + Buffer.from(JSON.stringify({ ...payload, ...patch })).toString("hex");
+    await assert.rejects(
+      service.listBills(accountId, { cursor: invalidCursor }),
+      (error) => error instanceof AppError && error.code === "INVALID_CURSOR",
+    );
+  }
   const invalidFilterCursor = `c_${Buffer.from(JSON.stringify({
     v: 2,
     accountId,
@@ -1643,7 +1644,16 @@ test("list_bills 高级筛选按公开金额排序，且游标拒绝篡改", asy
   assert.deepEqual(second.bills.map(({ id }) => id), ["1770000000000100102"]);
   assert.equal(second.nextCursor, null);
 
+  await assert.rejects(
+    service.listBills(accountId, { cursor: first.nextCursor! + "gg" }),
+    (error) => error instanceof AppError && error.code === "INVALID_CURSOR",
+  );
   const decoded = JSON.parse(Buffer.from(first.nextCursor!.slice(3), "hex").toString("utf8")) as Record<string, unknown>;
+  const wrongAccountCursor = "c3_" + Buffer.from(JSON.stringify({ ...decoded, accountId: accountId + 1 })).toString("hex");
+  await assert.rejects(
+    service.listBills(accountId, { cursor: wrongAccountCursor }),
+    (error) => error instanceof AppError && error.code === "INVALID_CURSOR",
+  );
   (decoded.filters as Record<string, unknown>).minMoney = "9";
   const tampered = `c3_${Buffer.from(JSON.stringify(decoded)).toString("hex")}`;
   await assert.rejects(

@@ -1,8 +1,8 @@
-import { createHash, randomUUID } from "node:crypto";
-import { access, lstat, mkdir, open, readFile, realpath, rename, unlink } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { open, readFile, unlink } from "node:fs/promises";
 import { z } from "zod";
 import { Database } from "bun:sqlite";
+import { fingerprint } from "./fingerprint.ts";
+import { privatePath, writePrivateJson } from "./private-files.ts";
 
 export const recordSchema = z.object({
   id: z.string().min(1), source: z.enum(["wechat", "alipay"]), sourceRow: z.number().int().positive(),
@@ -96,50 +96,6 @@ export function proposeMatches(records: SourceRecord[], bills: LedgerBill[], rul
     note: "Candidates can overlap. Review composition, refunds, cross-channel funding and attachments before accepting; no automatic write plan." };
 }
 
-/** Reject private output anywhere inside a Git checkout, including symlinked parents. */
-export async function privatePath(path: string) {
-  const target = resolve(path);
-  let ancestor = dirname(target);
-  const missing: string[] = [];
-  while (true) {
-    try { ancestor = await realpath(ancestor); break; } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      missing.unshift(basename(ancestor));
-      const parent = dirname(ancestor);
-      if (parent === ancestor) throw error;
-      ancestor = parent;
-    }
-  }
-  let check = ancestor;
-  while (true) {
-    let exists = false;
-    try { await access(join(check, ".git")); exists = true; } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    if (exists) throw new Error("Private output must be outside every Git checkout");
-    const parent = dirname(check);
-    if (parent === check) break;
-    check = parent;
-  }
-  const directory = join(ancestor, ...missing);
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  const result = join(directory, basename(target));
-  try {
-    if ((await lstat(result)).isSymbolicLink()) throw new Error("Private output cannot be a symbolic link");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  return result;
-}
-export async function writePrivateJson(path: string, value: unknown, replace = false) {
-  const target = await privatePath(path);
-  const temporary = replace ? target + "." + randomUUID() + ".tmp" : target;
-  const file = await open(temporary, "wx", 0o600);
-  try { await file.writeFile(JSON.stringify(value, null, 2) + "\n"); await file.sync(); }
-  finally { await file.close(); }
-  if (replace) await rename(temporary, target);
-}
-
 const operationSchema = z.object({
   id: z.string().regex(/^[A-Za-z0-9_-]{1,100}$/),
   tool: z.enum(["create_bills", "update_bills", "create_transfer", "update_transfer", "create_refund", "update_refund", "reimburse_bills"]),
@@ -155,14 +111,6 @@ export const planSchema = z.object({
   if (new Set(p.expectedBills.map(b => b.billId)).size !== p.expectedBills.length) ctx.addIssue({ code: "custom", message: "Duplicate bill fingerprints" });
 });
 export type WritePlan = z.infer<typeof planSchema>;
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
-  if (value && typeof value === "object") return "{" + Object.keys(value).sort().map(k =>
-    JSON.stringify(k) + ":" + canonical((value as Record<string, unknown>)[k])).join(",") + "}";
-  return JSON.stringify(value);
-}
-export function planHash(plan: WritePlan) { return createHash("sha256").update(canonical(plan)).digest("hex"); }
-export function billFingerprint(bill: unknown) { return createHash("sha256").update(canonical(bill)).digest("hex"); }
 type PlanOperation = WritePlan["operations"][number];
 interface Journal {
   version: 1; hash: string; batchId: string;
@@ -200,13 +148,13 @@ export async function executeJournal(
     let journal: Journal;
     try {
       journal = JSON.parse(stored?.payload ?? await readFile(target, "utf8")) as Journal;
-      if (journal.version !== 1 || journal.hash !== planHash(plan) || journal.batchId !== plan.batchId) throw new Error("Journal does not match plan");
+      if (journal.version !== 1 || journal.hash !== fingerprint(plan) || journal.batchId !== plan.batchId) throw new Error("Journal does not match plan");
       if (!Array.isArray(journal.operations) || journal.operations.some((entry, i) =>
         entry.id !== plan.operations[i]?.id || (entry.status !== "confirmed" &&
           (i !== journal.operations.length - 1 || !["pending", "uncertain"].includes(entry.status))))) throw new Error("Invalid journal");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      journal = { version: 1, hash: planHash(plan), batchId: plan.batchId, operations: [] };
+      journal = { version: 1, hash: fingerprint(plan), batchId: plan.batchId, operations: [] };
     }
     const persist = async () => {
       database!.query("INSERT INTO receipt (id, payload) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload")

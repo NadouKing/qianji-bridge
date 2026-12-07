@@ -100,11 +100,7 @@ bun run reconcile apply --plan "$privateDir/plan.json" --journal "$privateDir/re
 
 ## 离线验证
 
-```sh
-bun test
-bun run typecheck
-python -B -m unittest discover -s test -p read_bill_test.py
-```
+开发验证命令见 [README](../README.md#开发)。
 
 解析和恢复测试使用虚构文件、内存数据库及 mock MCP／上游响应，不连接个人服务或真实数据库。
 
