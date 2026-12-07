@@ -14,7 +14,7 @@
 
 ## 快速开始
 
-按[部署与配置](docs/deployment.md#快速开始)使用 [Bun](https://bun.sh/) 1.3.14 或更新版本启动源码，或使用 Docker。连接支持 Streamable HTTP 和自定义 Authorization Header 的 MCP 客户端。默认 MCP 地址为 `http://127.0.0.1:3000/mcp`。
+按[部署与配置](docs/deployment.md#快速开始)使用 [Bun](https://bun.sh/) 1.4.5 或更新版本启动源码，或使用 Docker。连接支持 MCP 2026-07-28、Streamable HTTP 和自定义 Authorization Header 的客户端。默认 MCP 地址为 `http://127.0.0.1:3000/mcp`。
 
 ## 文档
 

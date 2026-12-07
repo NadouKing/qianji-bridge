@@ -54,25 +54,10 @@ export class ServerStore implements DataStore {
       .map((row) => String(Object.values(row)[0]));
     if (existingTables.includes("qianji_schema_versions")) {
       const versions = await this.query(this.sql, "SELECT version FROM qianji_schema_versions ORDER BY version");
-      if (versions.length !== 1 || existingTables.length !== 6) {
-        throw new Error("Unsupported or incomplete qianji-mcp database schema");
+      if (versions.length !== 1 || Number(versions[0]!.version) !== 3 ||
+          existingTables.length !== 6 || !(await this.hasCurrentAccountColumns())) {
+        throw new Error("Unsupported or incomplete SQL schema: migrate with the previous qianji-bridge release before upgrading");
       }
-      const version = Number(versions[0]!.version);
-      if (version === 1) {
-        await this.migrateToVersion2();
-        await this.migrateToVersion3();
-        await this.ensureTimeZoneColumn();
-        return;
-      }
-      if (version === 2) {
-        await this.migrateToVersion3();
-        await this.ensureTimeZoneColumn();
-        return;
-      }
-      if (version !== 3 || !(await this.hasLoginIdentifierColumn())) {
-        throw new Error("Unsupported or incomplete qianji-mcp database schema");
-      }
-      await this.ensureTimeZoneColumn();
       return;
     }
     if (existingTables.length > 0) throw new Error("QIANJI_MCP_DATABASE_URL must reference an empty or initialized qianji-mcp database");
@@ -81,7 +66,6 @@ export class ServerStore implements DataStore {
       applied_at BIGINT NOT NULL
     )${this.dialect === "mysql" ? " ENGINE=InnoDB" : ""}`);
     for (const statement of schemaStatements(this.dialect)) await this.sql.unsafe(statement);
-    await this.ensureTimeZoneColumn();
     await this.query(this.sql, "INSERT INTO qianji_schema_versions(version, applied_at) VALUES (?, ?)", [3, unixNow()]);
   }
 
@@ -358,49 +342,12 @@ export class ServerStore implements DataStore {
     return client.unsafe<Row[]>(sql, values) as unknown as Promise<Row[]>;
   }
 
-  /** 从版本 1 增加可空登录标识，列先落地，使 MySQL DDL 中断后可幂等重试。 */
-  private async migrateToVersion2(): Promise<void> {
-    if (!(await this.hasLoginIdentifierColumn())) {
-      await this.sql.unsafe("ALTER TABLE accounts ADD COLUMN login_identifier VARCHAR(320)");
-    }
-    await this.sql.begin(async (tx) => {
-      await this.query(tx, "DELETE FROM qianji_schema_versions WHERE version = 1");
-      await this.query(tx, "INSERT INTO qianji_schema_versions(version, applied_at) VALUES (?, ?)", [2, unixNow()]);
-    });
-  }
-
-  /** 将目录缓存约束扩展到内部币种目录，DDL 可幂等重试且不改现有快照数据。 */
-  private async migrateToVersion3(): Promise<void> {
+  private async hasCurrentAccountColumns(): Promise<boolean> {
     const rows = await this.query(this.sql, this.dialect === "postgres"
-      ? "SELECT constraint_name FROM information_schema.table_constraints WHERE table_schema = current_schema() AND table_name = 'catalog_cache' AND constraint_type = 'CHECK'"
-      : "SELECT constraint_name FROM information_schema.table_constraints WHERE table_schema = DATABASE() AND table_name = 'catalog_cache' AND constraint_type = 'CHECK'");
-    for (const row of rows) {
-      const name = String(row.constraint_name);
-      if (!/^[A-Za-z0-9_]+$/.test(name)) throw new Error("Unsupported catalog_cache constraint name");
-      await this.sql.unsafe(this.dialect === "postgres"
-        ? `ALTER TABLE catalog_cache DROP CONSTRAINT "${name}"`
-        : `ALTER TABLE catalog_cache DROP CHECK \`${name}\``);
-    }
-    await this.sql.unsafe("ALTER TABLE catalog_cache ADD CONSTRAINT qianji_catalog_kind_check CHECK (kind IN ('books', 'assets', 'categories', 'tags', 'currencies'))");
-    await this.sql.begin(async (tx) => {
-      await this.query(tx, "DELETE FROM qianji_schema_versions WHERE version = 2");
-      await this.query(tx, "INSERT INTO qianji_schema_versions(version, applied_at) VALUES (?, ?)", [3, unixNow()]);
-    });
-  }
-
-  /** Additive and restart-safe; schema v3 readers tolerate this column on rollback. */
-  private async ensureTimeZoneColumn(): Promise<void> {
-    const rows = await this.query(this.sql, this.dialect === "postgres"
-      ? "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'accounts' AND column_name = 'time_zone'"
-      : "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'accounts' AND column_name = 'time_zone'");
-    if (!rows.length) await this.sql.unsafe("ALTER TABLE accounts ADD COLUMN time_zone VARCHAR(100) NOT NULL DEFAULT 'Asia/Shanghai'");
-  }
-
-  private async hasLoginIdentifierColumn(): Promise<boolean> {
-    const rows = await this.query(this.sql, this.dialect === "postgres"
-      ? "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'accounts' AND column_name = 'login_identifier'"
-      : "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'accounts' AND column_name = 'login_identifier'");
-    return rows.length === 1;
+      ? "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'accounts' AND column_name IN ('login_identifier', 'time_zone')"
+      : "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'accounts' AND column_name IN ('login_identifier', 'time_zone')");
+    const names = new Set(rows.map(row => String(row.column_name)));
+    return names.has("login_identifier") && names.has("time_zone");
   }
 }
 
@@ -430,7 +377,7 @@ function schemaStatements(dialect: Dialect): string[] {
   const double = dialect === "postgres" ? "DOUBLE PRECISION" : "DOUBLE";
   const adminColumn = dialect === "mysql" ? ", admin_guard VARCHAR(5) GENERATED ALWAYS AS (CASE WHEN role = 'admin' THEN 'admin' ELSE NULL END) STORED UNIQUE" : "";
   const statements = [
-    `CREATE TABLE IF NOT EXISTS accounts (id ${serial}, uid VARCHAR(255)${dialect === "mysql" ? " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin" : ""} NOT NULL UNIQUE, utoken TEXT NOT NULL, devid VARCHAR(255) NOT NULL, login_identifier VARCHAR(320), created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL, user_json ${text}, user_refreshed_at_ms BIGINT, write_quota_date VARCHAR(10), write_quota_used INTEGER NOT NULL DEFAULT 0 CHECK (write_quota_used >= 0))${dialect === "mysql" ? " ENGINE=InnoDB" : ""}`,
+    `CREATE TABLE IF NOT EXISTS accounts (id ${serial}, uid VARCHAR(255)${dialect === "mysql" ? " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin" : ""} NOT NULL UNIQUE, utoken TEXT NOT NULL, devid VARCHAR(255) NOT NULL, login_identifier VARCHAR(320), created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL, user_json ${text}, user_refreshed_at_ms BIGINT, time_zone VARCHAR(100) NOT NULL DEFAULT 'Asia/Shanghai')${dialect === "mysql" ? " ENGINE=InnoDB" : ""}`,
     `CREATE TABLE IF NOT EXISTS pats (id ${serial}, account_id BIGINT, token VARCHAR(255)${dialect === "mysql" ? " CHARACTER SET ascii COLLATE ascii_bin" : ""} NOT NULL UNIQUE, role VARCHAR(5) NOT NULL CHECK (role IN ('admin', 'user')), remark VARCHAR(100) NOT NULL, expires_at BIGINT, created_at BIGINT NOT NULL${adminColumn}, FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE)${dialect === "mysql" ? " ENGINE=InnoDB" : ""}`,
     `CREATE TABLE IF NOT EXISTS sync_state (account_id BIGINT PRIMARY KEY, lasttimes_json ${text} NOT NULL, FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE)${dialect === "mysql" ? " ENGINE=InnoDB" : ""}`,
     `CREATE TABLE IF NOT EXISTS catalog_cache (account_id BIGINT NOT NULL, kind VARCHAR(10) NOT NULL, scope VARCHAR(255) NOT NULL, data_json ${text} NOT NULL, refreshed_at_ms BIGINT NOT NULL, CONSTRAINT qianji_catalog_kind_check CHECK (kind IN ('books', 'assets', 'categories', 'tags', 'currencies')), PRIMARY KEY (account_id, kind, scope), FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE)${dialect === "mysql" ? " ENGINE=InnoDB" : ""}`,

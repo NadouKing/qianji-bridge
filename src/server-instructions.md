@@ -49,11 +49,11 @@
 - 退款：创建使用 `create_refund`，修改使用 `update_refund`，修改按 `refundBillId` 定位单笔退款，不传源账单 ID
 - 报销：创建使用 `reimburse_bills`，提供源账单列表和本次总金额，单条报销入账删除使用 `delete_reimbursement`，按源账单取消全部报销关系使用 `cancel_reimbursements`
   1. 首次调用提示迁移新版报销时，告知用户迁移后旧版本将不能继续使用报销
-  2. 取得明确同意后，保留相同业务参数，仅将 `confirmReimbursementUpgrade` 设为 `true`。启用持久回执时，沿用原 `requestId` 和 `expectedBills`，先用 `get_operation_status` 确认 `awaitingConfirmation` 或旧回执中明确的迁移提示
+  2. 取得明确同意后，保留相同业务参数，仅将 `confirmReimbursementUpgrade` 设为 `true`。启用持久回执时，沿用原 `requestId` 和 `expectedBills`，先用 `get_operation_status` 确认 `awaitingConfirmation`
   3. 不得预先同意，服务器只在钱迹明确要求时迁移并只重试一次
   4. 迁移完成但报销结果未确认时，先查原请求及实际账目，不得再次迁移
 
-退款和报销必须使用专用工具，不得自行构造账单关联关系。
+退款和报销必须使用专用工具，不得自行构造账单关联关系。遇到账单详情的 `refundRelationUnavailable=true` 或 `LEGACY_REFUND_RELATION`，先在钱迹 App 核实退款关系。
 
 - 分类：创建一级分类使用 `create_categories`，批量创建子分类使用 `create_subcategories`，改名使用 `update_categories`，移动或调整层级使用 `move_category`，重排顺序使用 `reorder_categories`
 - 标签：创建使用 `create_tags`，创建标签组使用 `create_tag_groups`，改名、移动分组或改色使用 `update_tags`，重排标签使用 `reorder_tags`，重排标签组使用 `reorder_tag_groups`

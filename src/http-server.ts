@@ -93,7 +93,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   };
 }
 
-/** 围绕官方双版本 MCP 处理器组合 HTTP 路由。 */
+/** 组合现行 MCP 处理器与 HTTP 路由。 */
 export function createHttpApplication(
   config: AppConfig,
   store: DataStore,
@@ -107,7 +107,7 @@ export function createHttpApplication(
     if (!principal) throw new Error("MCP request authentication context is missing");
     return createMoneyTrackMcp(service, store, principal, bindingTickets);
   }, {
-    legacy: "stateless",
+    legacy: "reject",
     onerror: (error: unknown) => console.error("MCP handler error:", error),
   });
 

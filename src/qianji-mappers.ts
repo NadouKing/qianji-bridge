@@ -5,7 +5,8 @@ import {
   publicBillId,
   publicOpaqueId,
   publicUserId,
-  refundRelationshipMap,
+  hasLegacyRefundMarker,
+  relationshipMap,
   reimbursementRelationshipMap,
   relationshipTotal,
   tagIdsFrom,
@@ -341,7 +342,9 @@ function billSourceName(code: number, raw: Record<string, unknown>): string {
 /** 将退款和报销关系转换为公开账单 ID 字段。 */
 function addBillRelationships(output: Record<string, unknown>, raw: Record<string, unknown>): void {
   const extra = billExtra(raw);
-  const refunds = refundRelationshipMap(raw);
+  const refunds = relationshipMap(extra.rfds);
+  const refundRelationUnavailable = refunds.size === 0 && hasLegacyRefundMarker(extra);
+  if (refundRelationUnavailable) output.refundRelationUnavailable = true;
   const reimbursements = reimbursementRelationshipMap(raw);
   const refundBillIds = [...refunds.keys()];
   const reimbursementBillIds = [...reimbursements.keys()];
@@ -354,7 +357,7 @@ function addBillRelationships(output: Record<string, unknown>, raw: Record<strin
       remainingAmount: Math.max(0, decimalSubtract(publicMoney(raw), totalAmount)),
     };
   }
-  if (reimbursements.size > 0) {
+  if (reimbursements.size > 0 && !refundRelationUnavailable) {
     const totalAmount = relationshipTotal(reimbursements);
     output.reimbursementProgress = {
       totalAmount,

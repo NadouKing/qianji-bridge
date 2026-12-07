@@ -87,6 +87,38 @@ test("debt rejects overpayment before dispatch and reports post-dispatch balance
   assert.equal((await debtDetails(f.ctx,debtId)).debt.balance,9);
 });
 
+test("installment allocation conserves integer cents and uses only the requested remainder slot", () => {
+  let seed = 0x51a1c0de;
+  const next = (max: number) => {
+    seed = (Math.imul(1_664_525, seed) + 1_013_904_223) >>> 0;
+    return seed % max;
+  };
+  const sum = (parts: number[]) => parts.reduce((total, part) => total + Math.round(part * 100), 0);
+  for (let round = 0; round < 256; round++) {
+    const periods = 2 + next(119);
+    const cents = periods + next(1_000_000);
+    const feeCents = next(250_000);
+    for (const method of ["average", "first", "last"] as const) {
+      for (const remainder of ["first", "last"] as const) {
+        const allocation = installmentAllocation(cents / 100, feeCents / 100, periods, method, remainder);
+        assert.equal(sum(allocation.principal), cents);
+        assert.equal(sum(allocation.fees), feeCents);
+        const extra = remainder === "first" ? 0 : periods - 1;
+        const feeIndex = method === "average" ? extra : method === "first" ? 0 : periods - 1;
+        for (let index = 0; index < periods; index++) {
+          assert.equal(Math.round(allocation.principal[index]! * 100),
+            Math.floor(cents / periods) + (index === extra ? cents % periods : 0));
+          const perFee = method === "average" ? Math.floor(feeCents / periods) : 0;
+          assert.equal(Math.round(allocation.fees[index]! * 100),
+            perFee + (index === feeIndex ? feeCents - perFee * periods : 0));
+        }
+      }
+    }
+    assert.throws(() => installmentAllocation((periods - 1) / 100, feeCents / 100, periods, "average", "last"),
+      /每期本金/);
+  }
+});
+
 test("installment allocations conserve cents and future settings can be configured and removed without history changes",async t=>{
   const f=fixture();t.after(()=>f.store.close());
   for(const feeMethod of ["average","first","last"] as const) for(const remainder of ["first","last"] as const) {

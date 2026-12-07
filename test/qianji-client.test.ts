@@ -52,8 +52,8 @@ test("ctrl/act 只接受两段接口路径", () => {
   assert.throws(() => extractCtrlAct("/a/b/c"), { message: "钱迹接口路径无法签名" });
 });
 
-test("已确认的 reqidv2 算法可用固定时钟复现", () => {
-  assert.equal(createReqidv2("category", "listv2", 1_770_000_000_000), "e22405eab2a3e6a5da921c2d0c829be0");
+test("Android 4.5.6 版本号参与固定时钟的 reqidv2 计算", () => {
+  assert.equal(createReqidv2("category", "listv2", 1_770_000_000_000), "e0e319a189333a16bf15800450a4e9da");
 });
 
 test("JSON 解析和序列化不丢失 64 位业务 ID", () => {
@@ -133,7 +133,7 @@ test("钱迹账单的 assetId、fromId 和 targetId 拒绝 0", async () => {
   }
 });
 
-test("统一 Client 使用 Android 4.5.4 公共头并直接转发登录密码 MD5", async () => {
+test("统一 Client 使用 Android 4.5.6 官网版公共头并直接转发登录密码 MD5", async () => {
   let captured: { url: string; headers: Headers; body: URLSearchParams; redirect?: RequestRedirect } | undefined;
   const passwordMd5 = md5("plain-password");
   const client = new QianjiClient({
@@ -164,8 +164,8 @@ test("统一 Client 使用 Android 4.5.4 公共头并直接转发登录密码 MD
   assert.equal(captured?.headers.get("devname"), "MCP");
   assert.equal(captured?.headers.get("os"), "1");
   assert.equal(captured?.headers.get("pkg"), "com.mutangtech.qianji");
-  assert.equal(captured?.headers.get("vs"), "1234");
-  assert.equal(captured?.headers.get("vsn"), "4.5.4");
+  assert.equal(captured?.headers.get("vs"), "1256");
+  assert.equal(captured?.headers.get("vsn"), "4.5.6");
   assert.equal(captured?.headers.get("mk"), "guanwang");
   assert.equal(captured?.headers.get("ctrl"), "account");
   assert.equal(captured?.headers.get("act"), "login");

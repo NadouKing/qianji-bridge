@@ -3,11 +3,11 @@ import { dirname } from "node:path";
 import { randomBytes } from "node:crypto";
 import { Database } from "bun:sqlite";
 
-import { refundRelationshipMap, reimbursementRelationshipMap, validatedCurrencyConversion } from "./bill-rules.ts";
+import { reimbursementRelationshipMap, relationshipMap, validatedCurrencyConversion } from "./bill-rules.ts";
 import { AppError } from "./errors.ts";
 import { isOptionalPositiveLongId, isPositiveLongId } from "./ids.ts";
 import { parseQianjiJson } from "./qianji-client.ts";
-import { SCHEMA } from "./sqlite-schema.ts";
+import { initializeSqliteSchema } from "./sqlite-schema.ts";
 
 export type PatRole = "admin" | "user";
 export type CatalogKind = "books" | "assets" | "categories" | "tags" | "currencies";
@@ -172,21 +172,21 @@ interface SqlRow {
 export class Store implements DataStore {
   readonly db: Database;
 
-  /** 打开数据库、收紧文件权限、创建 Schema 并执行兼容迁移。 */
+  /** Open the database and validate its schema before enabling WAL. */
   constructor(path: string) {
     if (path !== ":memory:") {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     }
     this.db = new Database(path, { safeIntegers: true, strict: true });
-    if (path !== ":memory:") chmodSync(path, 0o600);
-    this.db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
-    if (path !== ":memory:") this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec(SCHEMA);
-    this.migrateAccountCache();
-    this.migrateLegacyPatScopes();
-    this.migrateSyncState();
-    this.migrateCatalogCacheKinds();
-    this.dropLegacyReferenceCaches();
+    try {
+      if (path !== ":memory:") chmodSync(path, 0o600);
+      this.db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+      initializeSqliteSchema(this.db);
+      if (path !== ":memory:") this.db.exec("PRAGMA journal_mode = WAL;");
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
 
   /** 关闭数据库连接。 */
@@ -578,104 +578,6 @@ export class Store implements DataStore {
     return Boolean(this.db.prepare("SELECT 1 FROM accounts WHERE id = ?").get(accountId));
   }
 
-  /** 为早于用户缓存功能创建的数据库补充缓存和配额列。 */
-  private migrateAccountCache(): void {
-    const columns = new Set(
-      (this.db.prepare("PRAGMA table_info(accounts)").all() as SqlRow[]).map(({ name }) => String(name)),
-    );
-    const missing = [
-      ["user_json", "TEXT"],
-      ["user_refreshed_at_ms", "INTEGER"],
-      ["write_quota_date", "TEXT"],
-      ["time_zone", "TEXT NOT NULL DEFAULT 'Asia/Shanghai'"],
-      ["write_quota_used", "INTEGER NOT NULL DEFAULT 0 CHECK (write_quota_used >= 0)"],
-      ["login_identifier", "TEXT"],
-    ].filter(([name]) => !columns.has(name!));
-    if (missing.length === 0) return;
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      for (const [name, definition] of missing) {
-        this.db.exec(`ALTER TABLE accounts ADD COLUMN ${name} ${definition}`);
-      }
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  /** 删除已废弃的只读 PAT 列，同时保留现有凭据和绑定。 */
-  private migrateLegacyPatScopes(): void {
-    const columns = this.db.prepare("PRAGMA table_info(pats)").all() as SqlRow[];
-    if (!columns.some(({ name }) => name === "scopes")) return;
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      this.db.exec("ALTER TABLE pats DROP COLUMN scopes");
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  /** 将已废弃的逐账本游标表收敛为同步使用的单一全局游标。 */
-  private migrateSyncState(): void {
-    const columns = this.db.prepare("PRAGMA table_info(sync_state)").all() as SqlRow[];
-    if (!columns.some(({ name }) => name === "bookid")) return;
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      this.db.exec(`
-        DROP TABLE IF EXISTS sync_state_new;
-        CREATE TABLE sync_state_new (
-          account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-          lasttimes_json TEXT NOT NULL
-        );
-        INSERT OR REPLACE INTO sync_state_new(account_id, lasttimes_json)
-          SELECT account_id, lasttimes_json FROM sync_state WHERE bookid = -1;
-        DROP TABLE sync_state;
-        ALTER TABLE sync_state_new RENAME TO sync_state;
-      `);
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  /** 扩展目录缓存允许值，并在同一事务内保留现有快照。 */
-  private migrateCatalogCacheKinds(): void {
-    const definition = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'catalog_cache'")
-      .get() as SqlRow | undefined;
-    if (String(definition?.sql ?? "").includes("'currencies'")) return;
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      this.db.exec(`
-        DROP TABLE IF EXISTS catalog_cache_new;
-        CREATE TABLE catalog_cache_new (
-          account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-          kind TEXT NOT NULL CHECK (kind IN ('books', 'assets', 'categories', 'tags', 'currencies')),
-          scope TEXT NOT NULL,
-          data_json TEXT NOT NULL,
-          refreshed_at_ms INTEGER NOT NULL,
-          PRIMARY KEY (account_id, kind, scope)
-        );
-        INSERT INTO catalog_cache_new(account_id, kind, scope, data_json, refreshed_at_ms)
-          SELECT account_id, kind, scope, data_json, refreshed_at_ms FROM catalog_cache;
-        DROP TABLE catalog_cache;
-        ALTER TABLE catalog_cache_new RENAME TO catalog_cache;
-      `);
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  /** 删除已废弃的规范化目录表，当前快照仅保存在 `catalog_cache`。 */
-  private dropLegacyReferenceCaches(): void {
-    this.db.exec("DROP TABLE IF EXISTS books; DROP TABLE IF EXISTS assets; DROP TABLE IF EXISTS categories; DROP TABLE IF EXISTS tags;");
-  }
-
   /** 按主键读取 PAT，并附加可选的钱迹 UID。 */
   private verifyPatById(id: number): PatRecord | undefined {
     const row = this.db
@@ -750,7 +652,7 @@ export function normalizeBillForStorage(bill: Record<string, unknown>): StoredBi
     }
   }
   validatedCurrencyConversion(bill);
-  refundRelationshipMap(bill);
+  relationshipMap(extra?.rfds);
   reimbursementRelationshipMap(bill);
   return {
     id,

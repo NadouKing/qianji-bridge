@@ -91,9 +91,13 @@
 - 转账或信用卡还款：`money` 对应 APP 主金额输入框，`fee` 和 `discount` 不能同时大于 0，手续费包含在 `money` 中，优惠从实际转出金额扣减
 - 跨币种写入会使用账号已开启的多币种配置，`get_user_info.baseCurrency` 是当前本位币，账单 `currencyConversion` 是写入时的历史换算，不会按当前价格重算
 - 业务金额必须大于 0、不超过 `9,999,999,999.99` 且最多两位小数，手续费和优惠不能大于 `money`
+### 历史退款
+
+账单详情返回 `refundRelationUnavailable=true` 时，先在钱迹 App 内核对退款关系。依赖这些关系的退款、报销、关联删除或统计会返回 `LEGACY_REFUND_RELATION`。普通查询仍可读取账单本身。
+
 ### 报销迁移
 
-钱迹明确返回 `QIANJI_REIMBURSEMENT_UPGRADE_REQUIRED` 后，先告知用户迁移会使旧版客户端无法继续使用报销。用户明确同意后，保留原业务参数并将 `confirmReimbursementUpgrade` 设为 `true`。启用持久回执时，沿用原 `requestId` 和 `expectedBills`。`awaitingConfirmation` 表示首次报销已被上游拒绝，等待用户确认期间同账号可以继续处理其他操作。旧版回执可能为 `uncertain`，只有保存了同一请求的明确迁移错误时才能按原号继续。
+钱迹明确返回 `QIANJI_REIMBURSEMENT_UPGRADE_REQUIRED` 后，先告知用户迁移会使旧版客户端无法继续使用报销。用户明确同意后，保留原业务参数并将 `confirmReimbursementUpgrade` 设为 `true`。启用持久回执时，沿用原 `requestId` 和 `expectedBills`。`awaitingConfirmation` 表示首次报销已被上游拒绝，等待用户确认期间同账号可以继续处理其他操作。`uncertain` 仍会阻止自动续写或换号重发。先核实原请求、账单和审批状态。
 
 服务只在钱迹仍要求迁移时提交升级，并重新读取源账单后尝试一次报销。迁移后结果不明时，先查回执与实际账目，禁止再次迁移或重发原业务。
 

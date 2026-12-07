@@ -1,8 +1,6 @@
-import { randomUUID } from "node:crypto";
 
 import {
   McpServer,
-  UrlElicitationRequiredError,
   inputRequired,
   type CallToolResult,
   type InputRequiredResult,
@@ -293,6 +291,7 @@ const tagGroupSchema = z.object({
 });
 const billRelationshipSchemas = {
   refundSourceBillId: positiveIdText.optional().describe("退款来源账单 ID，仅退款子账单返回"),
+  refundRelationUnavailable: z.literal(true).optional().describe("仅存在旧退款标记，需要在钱迹 App 核对"),
   refundBillIds: z.array(positiveIdText).optional().describe("源账单关联的退款账单 ID 列表"),
   refundProgress: z.object({
     totalAmount: z.number().nonnegative().describe("累计退款金额，使用源账单币种且保留超额退款事实"),
@@ -2111,13 +2110,6 @@ async function toolResult<T extends object>(
           : `请连接钱迹账号后返回原操作\n\n${link.message}`,
         url: link.url,
       };
-      if (!ctx.mcpReq.envelope) {
-        // 部分旧客户端只展示顶层 JSON-RPC 错误，因此同时在消息中携带连接地址。
-        throw new UrlElicitationRequiredError(
-          [{ ...request, mode: "url", elicitationId: randomUUID() }],
-          request.message,
-        );
-      }
       return inputRequired({
         inputRequests: {
           connect_qianji: inputRequired.elicitUrl(request),

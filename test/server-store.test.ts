@@ -49,41 +49,38 @@ test("服务端解绑在断开 PAT 前锁定账号行", async () => {
   assert.equal(accountLock >= 0 && accountLock < detach, true);
 });
 
-test("服务端 v2 目录约束可迁移到 v3", async () => {
+test("externally hosted old schemas are refused before any schema changes", async () => {
   const store = new ServerStore(new URL("postgres://unused:unused@127.0.0.1:1/unused"));
   const internal = store as unknown as {
-    sql: {
-      unsafe(statement: string): Promise<unknown>;
-      begin<T>(callback: (tx: unknown) => Promise<T>): Promise<T>;
-    };
+    sql: { unsafe(statement: string): Promise<unknown> };
     query(client: unknown, statement: string): Promise<Record<string, unknown>[]>;
   };
   const realSql = internal.sql as typeof internal.sql & { close(): Promise<void> };
-  const statements: string[] = [];
-  internal.sql = {
-    async unsafe(statement) { statements.push(statement); return []; },
-    async begin<T>(callback: (tx: unknown) => Promise<T>) { return callback({}); },
-  };
+  let version = 1;
+  let hasTimeZone = false;
+  internal.sql = { async unsafe() { throw new Error("unexpected schema mutation"); } };
   internal.query = async (_client, statement) => {
-    statements.push(statement);
     if (statement.includes("information_schema.tables")) {
       return ["qianji_schema_versions", "accounts", "pats", "sync_state", "catalog_cache", "bills"]
-        .map((table_name) => ({ table_name }));
+        .map(table_name => ({ table_name }));
     }
-    if (statement === "SELECT version FROM qianji_schema_versions ORDER BY version") return [{ version: 2 }];
-    if (statement.includes("information_schema.table_constraints")) return [{ constraint_name: "catalog_cache_kind_check" }];
-    return [];
+    if (statement === "SELECT version FROM qianji_schema_versions ORDER BY version") return [{ version }];
+    if (statement.includes("information_schema.columns")) {
+      return hasTimeZone ? [{ column_name: "login_identifier" }, { column_name: "time_zone" }]
+        : [{ column_name: "login_identifier" }];
+    }
+    throw new Error("unexpected query");
   };
-
   try {
+    for (version of [1, 2, 3]) {
+      await assert.rejects(store.initialize(), /Unsupported or incomplete SQL schema/);
+    }
+    version = 3;
+    hasTimeZone = true;
     await store.initialize();
   } finally {
     await realSql.close();
   }
-  assert.equal(statements.some((statement) => statement.includes('DROP CONSTRAINT "catalog_cache_kind_check"')), true);
-  assert.equal(statements.some((statement) => statement.includes("ADD CONSTRAINT qianji_catalog_kind_check") && statement.includes("'currencies'")), true);
-  assert.equal(statements.includes("DELETE FROM qianji_schema_versions WHERE version = 2"), true);
-  assert.equal(statements.includes("INSERT INTO qianji_schema_versions(version, applied_at) VALUES (?, ?)"), true);
 });
 
 test.skipIf(urls.length === 0)("PostgreSQL 和 MySQL 保持存储、事务及标签契约", async () => {
