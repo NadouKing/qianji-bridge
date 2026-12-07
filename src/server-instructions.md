@@ -57,7 +57,7 @@
 
 - 分类：创建一级分类使用 `create_categories`，批量创建子分类使用 `create_subcategories`，改名使用 `update_categories`，移动或调整层级使用 `move_category`，重排顺序使用 `reorder_categories`
 - 标签：创建使用 `create_tags`，创建标签组使用 `create_tag_groups`，改名、移动分组或改色使用 `update_tags`，重排标签使用 `reorder_tags`，重排标签组使用 `reorder_tag_groups`
-- 周期任务：固定金额转账可用 `create_repeat_transfer` 从未来日期创建，其他支持类型用 `create_repeat_task`，编辑用 `update_repeat_task` 并传最新 `expectedVersion`，暂停或恢复用 `set_repeat_task_enabled`。周期写入当前仅支持 CNY，任务设置及本次生成的账单只能验证当前状态，未来调度需届时核验。变额投入以实际扣款逐笔核对
+- 周期任务：先查已有任务，每周或法定工作日的同币种固定转账用 `create_repeat_transfer`，其他支持的 CNY 周期用 `create_repeat_task`，均从未来日期创建。编辑用 `update_repeat_task` 并传最新 `expectedVersion`，暂停或恢复用 `set_repeat_task_enabled`。未来调度需届时查账，变额投入以实际扣款核对
 
 需要主动登录或重新登录当前钱迹账号时，使用 `connect_qianji` 获取一次性链接，未解绑的重新登录只能使用当前已连接的钱迹账号。
 

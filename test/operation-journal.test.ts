@@ -5,13 +5,24 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import type { CallToolResult } from "@modelcontextprotocol/server";
-import { errorResult, OperationJournal } from "../src/operation-journal.ts";
-import { AppError } from "../src/errors.ts";
+import { AppError, errorToolResult } from "../src/errors.ts";
+import { OperationJournal } from "../src/operation-journal.ts";
 import test from "./context.ts";
 import { noteRemoteWrite } from "../src/write-context.ts";
 
 const result: CallToolResult = { content: [{ type: "text", text: '{"id":"fixture"}' }], structuredContent: { id: "fixture" } };
 const noop = async () => {};
+
+test("shared MCP errors preserve the receipt wire format and hide unexpected exception details", () => {
+  const expected = { isError: true, content: [{
+    type: "text",
+    text: JSON.stringify({ error: { code: "FIXTURE_ERROR", message: "Fixture public message" } }),
+  }] };
+  assert.deepEqual(errorToolResult(new AppError("FIXTURE_ERROR", "Fixture public message")), expected);
+  const unexpected = JSON.stringify(errorToolResult(new Error("fixture private detail")));
+  assert.match(unexpected, /INTERNAL_ERROR/);
+  assert.doesNotMatch(unexpected, /fixture private detail/);
+});
 
 test("durable operation replay survives reopen, isolates UIDs and rejects changed content", async t => {
   const root = mkdtempSync(join(tmpdir(), "qianji-journal-")); t.after(() => rmSync(root, { recursive: true }));
@@ -52,7 +63,7 @@ test("a legacy reimbursement receipt can continue only after its explicit upgrad
   const journal = new OperationJournal(root);
   const initial = { args: { money: 4, confirmReimbursementUpgrade: false }, expected: [] };
   const approved = { ...initial, args: { ...initial.args, confirmReimbursementUpgrade: true } };
-  const rejection = errorResult(new AppError("QIANJI_REIMBURSEMENT_UPGRADE_REQUIRED", "Approval required"));
+  const rejection = errorToolResult(new AppError("QIANJI_REIMBURSEMENT_UPGRADE_REQUIRED", "Approval required"));
   await journal.execute("uid", "legacy", "reimburse_bills", initial, noop, async () => { noteRemoteWrite(); return rejection; });
   const db = new Database(join(root, readdirSync(root).find(name => name.endsWith(".sqlite"))!));
   try { db.run("UPDATE operations SET state='uncertain' WHERE request_id='legacy'"); }

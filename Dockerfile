@@ -9,7 +9,7 @@ COPY src ./src
 COPY test ./test
 COPY tsconfig.json ./tsconfig.json
 
-RUN bun run typecheck && bun test
+RUN bun run typecheck && bun run test
 
 FROM oven/bun:1.3.14-slim
 

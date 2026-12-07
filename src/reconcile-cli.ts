@@ -4,9 +4,11 @@ import { fileURLToPath } from "node:url";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { z } from "zod";
 import { operationErrorCode } from "./errors.ts";
+import { fingerprint } from "./fingerprint.ts";
+import { privatePath, writePrivateJson } from "./private-files.ts";
 import {
-  billFingerprint, executeJournal, importSchema, OperationFailure, planHash, planSchema, privatePath, proposeMatches,
-  rulesSchema, writePrivateJson, type LedgerBill, type ServerReceipts, type WritePlan,
+  executeJournal, importSchema, OperationFailure, planSchema, proposeMatches,
+  rulesSchema, type LedgerBill, type ServerReceipts, type WritePlan,
 } from "./reconciliation.ts";
 
 const billSchema = z.object({
@@ -143,7 +145,7 @@ async function checkRemainingWrites(plan: WritePlan, call: Call) {
 const billDetails = z.array(z.object({
   billId: z.string(), bill: z.record(z.string(), z.unknown()).nullable(), fingerprint: z.string().regex(/^[a-f0-9]{64}$/).nullish(),
 }));
-const detailFingerprint = (row: z.infer<typeof billDetails>[number]) => row.fingerprint ?? (row.bill ? billFingerprint(row.bill) : null);
+const detailFingerprint = (row: z.infer<typeof billDetails>[number]) => row.fingerprint ?? (row.bill ? fingerprint(row.bill) : null);
 
 const receiptStatus = z.object({
   requestId: z.string(), state: z.string(), tool: z.string().optional(),
@@ -156,9 +158,9 @@ const receiptExpectedBills = z.array(z.strictObject({
 
 export async function applyWritePlan(plan: WritePlan, journal: string, call: Call, hasStatusTool: boolean) {
   await checkWriteScope({ ...plan, operations: [] }, call);
-  const reviewedPlanHash = planHash(plan);
+  const reviewedPlanHash = fingerprint(plan);
   const generatedRequestId = (operation: WritePlan["operations"][number]) =>
-    "reconcile-" + billFingerprint([reviewedPlanHash, operation.id]);
+    "reconcile-" + fingerprint([reviewedPlanHash, operation.id]);
   const status = async (requestId: string) => {
     const receipt = receiptStatus.parse((await call("get_operation_status", { requestId })).operation);
     if (receipt.requestId !== requestId) throw new Error("Server receipt does not match the original request");
@@ -271,7 +273,7 @@ export async function main(args: string[]) {
   } else if (command === "apply") {
     const plan = planSchema.parse(await load(opts.require("plan")));
     if (!opts.has("apply")) {
-      console.log(JSON.stringify({ batchId: plan.batchId, operations: plan.operations.length, hash: planHash(plan), writes: 0 }));
+      console.log(JSON.stringify({ batchId: plan.batchId, operations: plan.operations.length, hash: fingerprint(plan), writes: 0 }));
       return;
     }
     const journal = await privatePath(opts.require("journal"));

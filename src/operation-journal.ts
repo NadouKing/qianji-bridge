@@ -3,8 +3,9 @@ import { createHash } from "node:crypto";
 import { chmodSync, closeSync, existsSync, openSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { CallToolResult, InputRequiredResult } from "@modelcontextprotocol/server";
-import { AppError, operationErrorCode, safeError } from "./errors.ts";
-import { billFingerprint, privatePath } from "./reconciliation.ts";
+import { AppError, errorToolResult, operationErrorCode } from "./errors.ts";
+import { fingerprint } from "./fingerprint.ts";
+import { privatePath } from "./private-files.ts";
 import { writeObservation } from "./write-context.ts";
 
 type Result = CallToolResult | InputRequiredResult;
@@ -41,7 +42,7 @@ export class OperationJournal {
   }
 
   private checkRejection(row: Row | null, tool: string, args: unknown) {
-    if (!row || row.tool!==tool || row.hash!==billFingerprint({tool,args})) throw new AppError("REQUEST_ID_CONFLICT","原请求工具、参数或账单指纹不一致");
+    if (!row || row.tool!==tool || row.hash!==fingerprint({tool,args})) throw new AppError("REQUEST_ID_CONFLICT","原请求工具、参数或账单指纹不一致");
     if (!["set_bill_images","update_bills","update_transfer"].includes(tool) || row.state!=="uncertain") throw new AppError("OPERATION_REVIEW_UNSUPPORTED","仅能复核已结束且被明确拒绝的普通账单修改");
     if (operationErrorCode(JSON.parse(row.result ?? "null")) !== "WRITE_FAILED") throw new AppError("OPERATION_REVIEW_UNSUPPORTED","超时、部分成功或未知错误不能自动解除门禁");
   }
@@ -59,23 +60,29 @@ export class OperationJournal {
       this.checkRejection(db.query<Row,[string]>("SELECT * FROM operations WHERE request_id=?").get(requestId),tool,args);
       db.exec("CREATE TABLE IF NOT EXISTS rejection_reviews (request_id TEXT PRIMARY KEY, reviewed_at INTEGER NOT NULL, evidence_hash TEXT NOT NULL)");
       const now=Math.floor(Date.now()/1000);
-      db.query("INSERT INTO rejection_reviews VALUES (?,?,?)").run(requestId,now,billFingerprint(args));
+      db.query("INSERT INTO rejection_reviews VALUES (?,?,?)").run(requestId,now,fingerprint(args));
       // Preserve the original error. Replaying this request still returns that error without dispatch.
       db.query("UPDATE operations SET state='notExecuted',updated_at=? WHERE request_id=?").run(now,requestId);
     }).immediate();} finally {db.close();}
   }
 
-  async completedCreation(uid: string, requestId: string, tool: "create_repeat_task" | "manage_debt", args: unknown) {
+  async writeAwaitingReview(uid: string, requestId: string, tool: "create_repeat_task" | "manage_debt", args: unknown) {
     const db=new Database(await privatePath(this.path(uid)),{readonly:true,strict:true});
     try {
       const row=db.query<Row,[string]>("SELECT * FROM operations WHERE request_id=?").get(requestId);
-      if (!row || row.tool!==tool || row.hash!==billFingerprint({tool:row.tool,args})) throw new AppError("REQUEST_ID_CONFLICT","原创建请求参数不一致");
-      if(row.state!=="uncertain" || operationErrorCode(JSON.parse(row.result ?? "null"))!=="WRITE_CONFIRMATION_FAILED") throw new AppError("OPERATION_REVIEW_UNSUPPORTED","只能复核创建接口已返回但回读未确认的请求，不处理超时或仍执行中的请求");
+      if (!row || row.tool!==tool || row.hash!==fingerprint({tool:row.tool,args})) throw new AppError("REQUEST_ID_CONFLICT","原请求参数不一致");
+      if(row.state!=="uncertain" || operationErrorCode(JSON.parse(row.result ?? "null"))!=="WRITE_CONFIRMATION_FAILED") throw new AppError("OPERATION_REVIEW_UNSUPPORTED","只能复核写入接口已返回但回读未确认的请求，不处理超时或仍执行中的请求");
       return {hash:row.hash,updatedAt:row.updated_at};
     }finally{db.close();}
   }
 
-  async recordRepeatCreationReview(uid: string, requestId: string, original: {hash:string;updatedAt:number}, verified: unknown, kind="unexecutedFutureTaskMatched") {
+  async recordWriteReview(
+    uid: string,
+    requestId: string,
+    original: { hash: string; updatedAt: number },
+    verified: unknown,
+    kind: "unexecutedFutureTaskMatched" | "createdDebtMatched" | "deletedDebtMatched",
+  ) {
     const db=new Database(await privatePath(this.path(uid)),{strict:true});
     db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=EXTRA;");
     try {db.transaction(()=>{
@@ -98,14 +105,14 @@ export class OperationJournal {
     const db = new Database(path, { strict: true });
     db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON;");
     db.exec("CREATE TABLE IF NOT EXISTS operations (request_id TEXT PRIMARY KEY, tool TEXT NOT NULL, hash TEXT NOT NULL, state TEXT NOT NULL, result TEXT, updated_at INTEGER NOT NULL)");
-    const hash = billFingerprint({ tool, args });
+    const hash = fingerprint({ tool, args });
     try {
       const existing = db.transaction(() => {
         const old = db.query<Row, [string]>("SELECT * FROM operations WHERE request_id=?").get(requestId);
         // Older versions recorded this explicit rejection as uncertain. Require the exact
         // old payload and response before allowing that same request to continue.
         const resume = old?.tool === "reimburse_bills" && tool === old.tool && reimbursementBeforeConfirmation !== undefined &&
-          old.hash === billFingerprint({ tool, args: reimbursementBeforeConfirmation }) &&
+          old.hash === fingerprint({ tool, args: reimbursementBeforeConfirmation }) &&
           (old.state === "awaitingConfirmation" || (old.state === "uncertain" &&
             operationErrorCode(JSON.parse(old.result ?? "null")) === "QIANJI_REIMBURSEMENT_UPGRADE_REQUIRED"));
         if (old && !resume) {
@@ -128,14 +135,14 @@ export class OperationJournal {
         .run(state, JSON.stringify(result), Math.floor(Date.now()/1000), requestId);
       try { await preflight(); }
       catch (error) {
-        const result = errorResult(error);
+        const result = errorToolResult(error);
         persist("notExecuted", result);
         return result;
       }
       let result: Result;
       const observation = { sent: false };
       try { result = await writeObservation.run(observation, action); }
-      catch (error) { result = errorResult(error); }
+      catch (error) { result = errorToolResult(error); }
       const confirmed = "content" in result && !result.isError;
       const needsConsent = tool === "reimburse_bills" && reimbursementBeforeConfirmation === undefined &&
         operationErrorCode(result) === "QIANJI_REIMBURSEMENT_UPGRADE_REQUIRED";
@@ -143,9 +150,4 @@ export class OperationJournal {
       return result;
     } finally { db.close(); }
   }
-}
-
-export function errorResult(error: unknown): CallToolResult {
-  const safe = safeError(error);
-  return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: { code: safe.code, message: safe.message } }) }] };
 }

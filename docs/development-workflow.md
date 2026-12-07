@@ -70,4 +70,4 @@ GitHub CLI 在 fork 内可能默认选择上游；查询或创建 PR 时显式�
 `bun run typecheck`；纯文档修改检查事实、相对链接和 `git diff --check`。
 测试不得连接个人生产数据库或为验证而新增真实账单。需要真实财务操作时另行取得明确授权。
 
-服务端和本地对账 CLI 的正式入口及文档见 [README](../README.md)。主分支推送会触发[镜像发布工作流](../.github/workflows/docker.yml)，构建会运行类型检查和 Bun 测试。镜像标签及本机验证命令见[部署说明](deployment.md#也可以使用-docker)。
+验证命令和使用入口见 [README](../README.md#开发)。[CI 工作流](../.github/workflows/docker.yml)在 PR 与主分支推送时运行 Python 账单导入测试和镜像构建。发布时机和标签见[部署说明](deployment.md#也可以使用-docker)。
