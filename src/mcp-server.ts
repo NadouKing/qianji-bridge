@@ -1180,15 +1180,27 @@ export function createMoneyTrackMcp(
   server.registerTool(
     "get_bill",
     {
-      description: "按账单 ID 返回完整账单详情",
-      inputSchema: z.strictObject({ billId: positiveIdText.describe("账单 ID") }),
-      outputSchema: z.object({ bill: billSchema.describe("完整账单") }),
+      description: "按账单 ID 返回完整账单详情，可按顺序指定一张附件并随结果返回原图",
+      inputSchema: z.strictObject({
+        billId: positiveIdText.describe("账单 ID"),
+        imageIndex: z.number().int().positive().optional().describe("可选附件序号，从 1 开始，省略只返回账单和图片地址"),
+      }),
+      outputSchema: z.object({
+        bill: billSchema.describe("完整账单"),
+        image: z.object({
+          index: z.number().int().positive().describe("请求的附件序号"),
+          status: z.enum(["included", "notFound", "unavailable"]).describe("原图已随 MCP 图片内容返回、序号不存在或原图暂不可读取"),
+          errorCode: z.string().optional().describe("原图无法返回时的错误码，账单详情仍可用"),
+        }).optional().describe("仅在指定附件序号时返回"),
+      }),
       annotations: readAnnotations,
     },
-    async ({ billId }, ctx) =>
-      toolResult(async () => ({
-        bill: await service.getBill(await userId(principal, store), billId),
-      }), ctx, principal, bindingTickets),
+    async ({ billId, imageIndex }, ctx) =>
+      toolResult(async () => service.getBillWithImage(await userId(principal, store), billId, imageIndex),
+        ctx, principal, bindingTickets, ({ bill, image, attachment }) => ({
+          structured: image ? { bill, image } : { bill },
+          image: attachment ? { type: "image", ...attachment } : undefined,
+        })),
   );
 
   server.registerTool(
@@ -2057,13 +2069,19 @@ async function toolResult<T extends object>(
   ctx: ServerContext | undefined,
   principal: AuthenticatedPat,
   bindingTickets: BindingTicketManager,
+  project?: (output: T) => {
+    structured: object;
+    image?: Extract<CallToolResult["content"][number], { type: "image" }>;
+  },
 ): Promise<CallToolResult | InputRequiredResult> {
   try {
     const output = await action();
-    const structured = output as Record<string, unknown>;
+    const { structured, image } = project?.(output) ?? { structured: output };
+    const content: CallToolResult["content"] = [{ type: "text", text: JSON.stringify(structured) }];
+    if (image) content.push(image);
     return {
-      content: [{ type: "text", text: JSON.stringify(output) }],
-      structuredContent: structured,
+      content,
+      structuredContent: structured as Record<string, unknown>,
     };
   } catch (error) {
     if (

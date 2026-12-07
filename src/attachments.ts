@@ -69,6 +69,48 @@ async function boundedBody(response: Response, limit: number): Promise<Buffer> {
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
 }
 
+const attachmentMimeTypes = new Map([
+  ["png", "image/png"],
+  ["jpeg", "image/jpeg"],
+  ["webp", "image/webp"],
+]);
+const supportedAttachmentMimes = [...attachmentMimeTypes.values()];
+
+/** Read a mapped bill attachment without sending any account or MCP credentials. */
+export async function readBillImage(fetch: QianjiFetch, imageUrl: string) {
+  const url = new URL(imageUrl);
+  if (url.origin !== "https://billimg.qianjiapp.com" || url.username || url.password || url.search || url.hash) {
+    throw new AppError("INVALID_BILL_IMAGE_URL", "账单图片地址不属于钱迹图片服务");
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      headers: { accept: supportedAttachmentMimes.join(",") },
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch {
+    throw new AppError("IMAGE_HTTP_ERROR", "无法连接钱迹图片服务", 502);
+  }
+  const mimeType = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!response.ok || !supportedAttachmentMimes.includes(mimeType)) {
+    await response.body?.cancel().catch(() => {});
+    throw new AppError("IMAGE_HTTP_ERROR", "钱迹图片服务未返回可用的图片", 502);
+  }
+
+  const bytes = await boundedBody(response, MAX_IMAGE_BYTES);
+  try {
+    const input = sharp(bytes, { limitInputPixels: MAX_IMAGE_PIXELS, failOn: "warning" });
+    const { format, pages = 1 } = await input.metadata();
+    if (pages !== 1 || attachmentMimeTypes.get(format ?? "") !== mimeType) throw new Error();
+    await input.stats();
+  } catch {
+    throw new AppError("INVALID_IMAGE", "仅支持可完整解码的单帧 PNG、JPEG 或 WebP，最多 2400 万像素");
+  }
+  return { mimeType, data: bytes.toString("base64") };
+}
+
 export async function uploadImage(fetch: QianjiFetch, uid: string, bytes: Buffer, token: string) {
   const original = await imageIdentity(bytes);
   const imageKey = sha256(Buffer.from(uid + ":" + original.sha256)).slice(0, 32);

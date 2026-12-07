@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { Client, StreamableHTTPClientTransport, UrlElicitationRequiredError } from "@modelcontextprotocol/client";
+import sharp from "sharp";
 
 import { BindingTicketManager } from "../src/auth.ts";
 import { Store, type PatRole } from "../src/data-store.ts";
@@ -588,7 +589,7 @@ test("普通 PAT 使用 2026-07-28 并取得当前业务工具契约", async (t)
   const listBillsTool = tools.find(({ name }) => name === "list_bills")!;
   const getBillTool = tools.find(({ name }) => name === "get_bill")!;
   assert.equal(listBillsTool.description, "分页查询当前钱迹账号的账单摘要，type 与 types、categoryId 与 categoryIds、tagId 与 tagIds、assetId 与 assetIds 每对筛选互斥，使用 cursor 时不能传其他筛选或分页参数");
-  assert.equal(getBillTool.description, "按账单 ID 返回完整账单详情");
+  assert.match(getBillTool.description ?? "", /按账单 ID 返回完整账单详情.*返回原图/);
   for (const [toolName, path] of [
     ["create_bills", ["bills", "items", "tagIds"]],
     ["update_bills", ["updates", "items", "patch", "tagIds"]],
@@ -1532,7 +1533,7 @@ test("旧缓存中的数字引用 ID 按新契约输出字符串", async (t) => 
   );
 });
 
-test("get_bill 通过 MCP 返回缓存附件地址，列表不包含地址且不能跨账号读取", async (t) => {
+test("get_bill 默认返回附件地址，指定序号时仅为有权访问的账单返回原图", async (t) => {
   const billId = "1770000000000123456";
   const otherBillId = "1770000000000123457";
   const raw = {
@@ -1541,10 +1542,23 @@ test("get_bill 通过 MCP 返回缓存附件地址，列表不包含地址且不
     images: ["fixture-image", "fixture-image_hg"],
   };
   let upstreamCalls = 0;
+  let imageCalls = 0;
+  const fixture = await sharp({
+    create: { width: 40, height: 24, channels: 3, background: "#176A58" },
+  }).webp().toBuffer();
   const { store, app, token } = setupApp({
-    fetch: async (input) => {
+    fetch: async (input, init) => {
+      const url = new URL(String(input));
+      if (url.hostname === "billimg.qianjiapp.com") {
+        imageCalls += 1;
+        assert.equal(init?.redirect, "error");
+        assert.deepEqual(Array.from(new Headers(init?.headers).keys()), ["accept"]);
+        if (url.pathname === "/fixture-image_hg!huge") return new Response("image area too large", { status: 403 });
+        assert.equal(url.href, "https://billimg.qianjiapp.com/fixture-image!webporigin");
+        return new Response(new Uint8Array(fixture), { headers: { "content-type": "image/webp" } });
+      }
       upstreamCalls += 1;
-      assert.equal(new URL(String(input)).pathname, "/syncv2/pull");
+      assert.equal(url.pathname, "/syncv2/pull");
       return Response.json({ ec: 200, data: {
         changes: [raw], deletes: [], categories: [], bookid: -1,
         pageoffset: 0, hasmore: 0, count: 1, pagesign: "", lasttimes: { cursor: 1 },
@@ -1571,13 +1585,41 @@ test("get_bill 通过 MCP 返回缓存附件地址，列表不包含地址且不
       "https://billimg.qianjiapp.com/fixture-image!webporigin",
       "https://billimg.qianjiapp.com/fixture-image_hg!huge",
     ]);
+    assert.equal(result.content.length, 1);
+    assert.equal("image" in (result.structuredContent as Record<string, unknown>), false);
   }
+  assert.equal(imageCalls, 0);
+
+  const withImage = await client.callTool({ name: "get_bill", arguments: { billId, imageIndex: 1 } });
+  assert.equal(withImage.isError, undefined, JSON.stringify(withImage.content[0]));
+  assert.deepEqual((withImage.structuredContent as Record<string, unknown>).image, { index: 1, status: "included" });
+  const image = withImage.content.find(item => item.type === "image");
+  assert.ok(image);
+  assert.equal(image.mimeType, "image/webp");
+  const bytes = Buffer.from(image.data, "base64");
+  assert.deepEqual(bytes, fixture);
+  const decoded = await sharp(bytes).raw().toBuffer({ resolveWithObject: true });
+  assert.equal(decoded.info.width, 40);
+  assert.equal(decoded.info.height, 24);
+  assert.doesNotMatch(JSON.stringify(withImage.structuredContent), /"data":/);
+
+  const unavailable = await client.callTool({ name: "get_bill", arguments: { billId, imageIndex: 2 } });
+  assert.equal(unavailable.isError, undefined);
+  const unavailableData = unavailable.structuredContent as Record<string, unknown>;
+  assert.deepEqual(unavailableData.image, { index: 2, status: "unavailable", errorCode: "IMAGE_HTTP_ERROR" });
+  assert.ok(unavailableData.bill);
+  assert.equal(unavailable.content.length, 1);
+
+  const missing = await client.callTool({ name: "get_bill", arguments: { billId, imageIndex: 3 } });
+  assert.deepEqual((missing.structuredContent as Record<string, unknown>).image, { index: 3, status: "notFound" });
+  assert.equal(missing.content.length, 1);
+
   const listed = await client.callTool({ name: "list_bills", arguments: { allBooks: true } });
   assert.equal(listed.isError, undefined);
   const rows = (listed.structuredContent as { results: Record<string, unknown>[] }).results;
   assert.equal(rows.length, 1);
   assert.equal("imageUrls" in rows[0]!, false);
-  const denied = await client.callTool({ name: "get_bill", arguments: { billId: otherBillId } });
+  const denied = await client.callTool({ name: "get_bill", arguments: { billId: otherBillId, imageIndex: 1 } });
   assert.equal(denied.isError, true);
   assert.match(JSON.stringify(denied.content), /BILL_NOT_FOUND/);
   assert.doesNotMatch(JSON.stringify(denied), /other-private-image/);
@@ -1593,6 +1635,7 @@ test("get_bill 通过 MCP 返回缓存附件地址，列表不包含地址且不
   ]);
   assert.doesNotMatch(JSON.stringify(batch), /other-private-image/);
   assert.equal(upstreamCalls, 1, "附件映射只读已同步缓存，不额外访问 API 或 CDN");
+  assert.equal(imageCalls, 2, "只有明确指定且有权访问的现有附件才请求 CDN");
 });
 
 test("get_bill 兼容上游省略 remark、assetId 和 updateTime", async (t) => {
