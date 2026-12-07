@@ -1371,6 +1371,28 @@ export class MoneyTrackService {
     });
   }
 
+  /** Resolve the image from an account-scoped bill before accessing the CDN. */
+  async getBillWithImage(accountId: number, billId: BillIdInput, imageIndex?: number) {
+    const bill = await this.getBill(accountId, billId);
+    if (imageIndex === undefined) return { bill };
+    const imageUrl = Array.isArray(bill.imageUrls) ? bill.imageUrls[imageIndex - 1] : undefined;
+    if (typeof imageUrl !== "string") return { bill, image: { index: imageIndex, status: "notFound" as const } };
+
+    try {
+      const attachment = await this.client.readBillImage(imageUrl);
+      return { bill, image: { index: imageIndex, status: "included" as const }, attachment };
+    } catch (error) {
+      return {
+        bill,
+        image: {
+          index: imageIndex,
+          status: "unavailable" as const,
+          errorCode: error instanceof AppError ? error.code : "IMAGE_HTTP_ERROR",
+        },
+      };
+    }
+  }
+
   /** 一次账号锁内读取所选完整详情，可先同步账单而不强制刷新全部目录。 */
   async getBills(accountId: number, billIds: BillIdInput[], refresh = false) {
     const ids = [...new Set(billIds.map(normalizeBillId))];

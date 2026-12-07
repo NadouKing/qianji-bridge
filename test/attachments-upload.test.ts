@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sharp from "sharp";
-import { decodeImageBase64, imageIdentity, imageEtag, imageUploadHost, uploadImage } from "../src/attachments.ts";
+import { decodeImageBase64, imageIdentity, imageEtag, imageUploadHost, MAX_IMAGE_BYTES, readBillImage, uploadImage } from "../src/attachments.ts";
 import { OperationJournal } from "../src/operation-journal.ts";
 import { noteRemoteWrite } from "../src/write-context.ts";
 import { Store } from "../src/data-store.ts";
@@ -55,6 +55,28 @@ test("upload verifies storage and CDN separately without forwarding account head
     assert.equal(result.pixelsVerified, readable);
   }
   await assert.rejects(uploadImage(async () => Response.json({key: "wrong", hash: "wrong"}), "fixture-uid", bytes, policy(["https://up.qiniu.com"])), /存储回执/);
+});
+
+test("inline bill images reject untrusted origins, mismatched content and oversized bodies", async () => {
+  const bytes = await png();
+  const url = "https://billimg.qianjiapp.com/fixture!webporigin";
+  const noFetch = async () => { assert.fail("untrusted attachment URL was fetched"); };
+  for (const badUrl of [
+    "https://billimg.qianjiapp.com.example.test/fixture",
+    "http://billimg.qianjiapp.com/fixture",
+    "https://user:password@billimg.qianjiapp.com/fixture",
+  ]) {
+    await assert.rejects(readBillImage(noFetch, badUrl), { code: "INVALID_BILL_IMAGE_URL" });
+  }
+  await assert.rejects(readBillImage(async () => new Response(bytes, {
+    headers: { "content-type": "image/webp" },
+  }), url), { code: "INVALID_IMAGE" });
+  await assert.rejects(readBillImage(async () => new Response(bytes.subarray(0, 34), {
+    headers: { "content-type": "image/png" },
+  }), url), { code: "INVALID_IMAGE" });
+  await assert.rejects(readBillImage(async () => new Response(new Uint8Array(MAX_IMAGE_BYTES + 1), {
+    headers: { "content-type": "image/jpeg" },
+  }), url), { code: "IMAGE_RESPONSE_TOO_LARGE" });
 });
 
 test("attachment append preserves old images and all bill fields, replacement clears only when explicit", async t => {

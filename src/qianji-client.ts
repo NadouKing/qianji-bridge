@@ -4,7 +4,7 @@ import { appendFileSync, chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
 import { AppError } from "./errors.ts";
-import { uploadImage } from "./attachments.ts";
+import { readBillImage, uploadImage } from "./attachments.ts";
 import { noteRemoteWrite } from "./write-context.ts";
 import {
   isCurrencySymbol,
@@ -322,6 +322,10 @@ export class QianjiClient {
     const data = asObject(await this.authPost(account, "/common/uploadtoken", { dt: 1 }));
     if (typeof data.v !== "string" || data.v.length < 10 || data.v.length > 10_000) throw new AppError("UPLOAD_TOKEN_INVALID", "上传令牌响应无效");
     return uploadImage(this.fetchImpl, account.uid, bytes, data.v);
+  }
+
+  async readBillImage(imageUrl: string) {
+    return readBillImage(this.fetchImpl, imageUrl);
   }
 
   /** APK page=0 请求返回完整目录，服务端不按 page 分页。 */

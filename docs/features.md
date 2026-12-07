@@ -25,7 +25,7 @@
 | 标签管理 | `create_tag_groups`、`delete_tag_groups`、`create_tags`、`update_tags`、`delete_tags`、`archive_tags`、`reorder_tags`、`reorder_tag_groups` |
 | 持久请求回执 | `get_operation_status`，启用后业务写入必须传 `requestId`，修改或关联已有账单还需 `expectedBills` |
 | 已结束操作的限定复核 | `verify_rejected_bill_operation`、`verify_future_repeat_creation`、`verify_debt_creation`、`verify_debt_deletion` |
-| 图片上传与关联 | `upload_bill_image`、`set_bill_images` |
+| 查看、上传及关联账单图片 | `get_bill` 的 `imageIndex`、`upload_bill_image`、`set_bill_images` |
 | 账本、资产基础管理及标签组改名 | `get_catalog_object`、`manage_catalog_object` |
 | 通用周期创建、编辑与删除未执行设置 | `create_repeat_task`、`update_repeat_task`、`delete_unused_repeat_task` |
 | CSV/JSON 摘要导出 | `export_bills` |
@@ -38,7 +38,7 @@
 当前适配和联调基线为 Android **4.5.4-1234**，不是对所有钱迹版本、平台和参数组合的兼容承诺。详细过程见[兼容性与验收记录](compatibility-4.5.4.md)。
 
 - 常用收支、转账、信用卡还款、退款、报销、分类/标签管理、跨币种和月预算已在授权的测试资源上验证，并核对写入后的金额和余额
-- 普通账单图片可通过详情返回的链接读取；超长图可能被 CDN 以图片面积过大拒绝处理，返回链接不代表下载一定成功
+- `get_bill` 可按序号返回单张原图；支持读取图片内容的 MCP 客户端可直接查看。超长图可能被 CDN 以图片面积过大拒绝处理
 - 年度预算设置、父子分类预算写入及部分异常登录状态只有离线覆盖
 - 目录编辑、周期、分期、分页导出、时区、借贷本金和附件的上线前验收范围见[隔离服务验收记录](capability-upgrade.md)
 - 新建资产和新借贷限明确 CNY，分期限独立 CNY 信用账户及未来起始日期；尚不支持历史分期回补、提前还款、修改已生成分期账单或跨币种借贷
