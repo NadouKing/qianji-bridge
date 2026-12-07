@@ -109,12 +109,9 @@ export class OperationJournal {
     try {
       const existing = db.transaction(() => {
         const old = db.query<Row, [string]>("SELECT * FROM operations WHERE request_id=?").get(requestId);
-        // Older versions recorded this explicit rejection as uncertain. Require the exact
-        // old payload and response before allowing that same request to continue.
         const resume = old?.tool === "reimburse_bills" && tool === old.tool && reimbursementBeforeConfirmation !== undefined &&
           old.hash === fingerprint({ tool, args: reimbursementBeforeConfirmation }) &&
-          (old.state === "awaitingConfirmation" || (old.state === "uncertain" &&
-            operationErrorCode(JSON.parse(old.result ?? "null")) === "QIANJI_REIMBURSEMENT_UPGRADE_REQUIRED"));
+          old.state === "awaitingConfirmation";
         if (old && !resume) {
           if (old.hash !== hash || old.tool !== tool) throw new AppError("REQUEST_ID_CONFLICT", "请求号已用于不同内容，禁止覆盖原回执");
           if (old.state === "confirmed" || old.state === "notExecuted" || old.state === "reviewed" || old.state === "awaitingConfirmation") return JSON.parse(old.result!) as Result;

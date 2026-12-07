@@ -51,6 +51,15 @@ test("matching uses net debit, exposes combined candidates and rejects ambiguous
   assert.equal(proposeMatches([source("a", 300, { kind: "退款", direction: "不计收支", status: "退款成功" })], [], rules).rows[0]!.status, "needs_review");
 });
 
+test("same-key candidate buckets preserve tie order and contiguous payments", () => {
+  const records = [source("first", 300), source("second", 300, { time: 1700000001 })];
+  const bills = [ledger("103", 3), ledger("101", 3), ledger("102", 6)];
+  const report = proposeMatches(records, bills, rules);
+  assert.deepEqual(report.rows.map(row => row.candidates.map(candidate => candidate.billId)),
+    [["103", "101"], ["103", "101"]]);
+  assert.deepEqual(report.aggregates.map(row => [row.billId, row.sourceIds]), [["102", ["first", "second"]]]);
+});
+
 test("receipt fingerprints keep their persisted format", () => {
   const expected = "a7fc02e7580cd5d6deb0f32f191bdaa5018d7014cdb1af1e2d157acbc1388f8f";
   assert.equal(fingerprint({ z: [null, true, "fixture"], a: { y: undefined, b: "test", a: 0 } }), expected);
@@ -93,7 +102,7 @@ test("journal resumes confirmed operations but stops on partial or uncertain res
   assert.equal(calls, 2);
 });
 
-test("CLI keeps legacy writes local and stops on an unresolved server receipt", async t => {
+test("CLI rejects old services, supports local receipts when explicitly unconfigured and stops on uncertain writes", async t => {
   const dir = await directory(t);
   const applied: Record<string, unknown>[] = [];
   let configured = false;
@@ -112,8 +121,10 @@ test("CLI keeps legacy writes local and stops on an unresolved server receipt", 
     }
     return { bills: [] };
   };
-  const legacy = join(dir, "legacy.json");
-  assert.equal((await applyWritePlan(plan, legacy, call, true)).confirmed, 2);
+  const local = join(dir, "local.json");
+  await assert.rejects(applyWritePlan(plan, local, call, false), /get_operation_status is required/);
+  assert.equal(applied.length, 0);
+  assert.equal((await applyWritePlan(plan, local, call, true)).confirmed, 2);
   assert.deepEqual(applied, plan.operations.map(operation => operation.arguments));
 
   configured = true;
@@ -169,6 +180,17 @@ test("durable receipt takes precedence over a stale or missing JSON mirror", asy
   assert.equal(JSON.parse(await readFile(path, "utf8")).operations.length, 2);
 });
 
+test("a JSON-only mirror cannot authorize resumed operations", async t => {
+  const dir = await directory(t), path = join(dir, "journal.json");
+  const mirror = JSON.stringify({ version: 1, hash: fingerprint(plan), batchId: plan.batchId,
+    operations: [{ id: "one", status: "confirmed" }] });
+  await writeFile(path, mirror);
+  let calls = 0;
+  await assert.rejects(executeJournal(plan, path, async () => { calls++; return {}; }), /receipt database is missing/);
+  assert.equal(calls, 0);
+  assert.equal(await readFile(path, "utf8"), mirror);
+});
+
 test("journal resume validates only unfinished work under its lock", async t => {
   const dir = await directory(t), path = join(dir, "journal.json");
   const before = ledger("101", 3);
@@ -176,8 +198,13 @@ test("journal resume validates only unfinished work under its lock", async t => 
     expectedBills: [{ billId: "101", hash: fingerprint(before) }],
     operations: [{ id: "edit", tool: "update_bills", arguments: { updates: [{ billId: "101", patch: { remark: "reviewed" } }] } }, plan.operations[1]],
   });
-  await writeFile(path, JSON.stringify({ version: 1, hash: fingerprint(update), batchId: update.batchId,
-    operations: [{ id: "edit", status: "confirmed" }] }));
+  const receipt = new Database(path + ".sqlite");
+  try {
+    receipt.exec("CREATE TABLE receipt (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL)");
+    receipt.query("INSERT INTO receipt VALUES (1, ?)").run(JSON.stringify({
+      version: 1, hash: fingerprint(update), batchId: update.batchId, operations: [{ id: "edit", status: "confirmed" }],
+    }));
+  } finally { receipt.close(); }
   const reads: string[] = [], writes: string[] = [];
   const call = async (name: string) => {
     reads.push(name);

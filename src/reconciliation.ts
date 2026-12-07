@@ -1,4 +1,4 @@
-import { open, readFile, unlink } from "node:fs/promises";
+import { lstat, open, unlink } from "node:fs/promises";
 import { z } from "zod";
 import { Database } from "bun:sqlite";
 import { fingerprint } from "./fingerprint.ts";
@@ -48,7 +48,9 @@ export function proposeMatches(records: SourceRecord[], bills: LedgerBill[], rul
   const byAmount = new Map<string, LedgerBill[]>();
   for (const bill of eligible) {
     const key = JSON.stringify([bill.assetId, cents(bill)]);
-    byAmount.set(key, [...(byAmount.get(key) ?? []), bill]);
+    const bucket = byAmount.get(key);
+    if (bucket) bucket.push(bill);
+    else byAmount.set(key, [bill]);
   }
   const rows = records.map(record => {
     const assetId = assetFor(record, rules);
@@ -72,7 +74,9 @@ export function proposeMatches(records: SourceRecord[], bills: LedgerBill[], rul
     const assetId = assetFor(r, rules);
     if (!assetId) continue;
     const key = JSON.stringify([assetId, merchantFor(r, rules)]);
-    grouped.set(key, [...(grouped.get(key) ?? []), r]);
+    const bucket = grouped.get(key);
+    if (bucket) bucket.push(r);
+    else grouped.set(key, [r]);
   }
   const aggregates = [];
   // Bounded contiguous windows, not arbitrary subsets fitted to a desired total.
@@ -145,17 +149,22 @@ export async function executeJournal(
     database.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = EXTRA; PRAGMA fullfsync = ON;");
     database.exec("CREATE TABLE IF NOT EXISTS receipt (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL)");
     const stored = database.query<{ payload: string }, []>("SELECT payload FROM receipt WHERE id = 1").get();
-    let journal: Journal;
-    try {
-      journal = JSON.parse(stored?.payload ?? await readFile(target, "utf8")) as Journal;
-      if (journal.version !== 1 || journal.hash !== fingerprint(plan) || journal.batchId !== plan.batchId) throw new Error("Journal does not match plan");
-      if (!Array.isArray(journal.operations) || journal.operations.some((entry, i) =>
-        entry.id !== plan.operations[i]?.id || (entry.status !== "confirmed" &&
-          (i !== journal.operations.length - 1 || !["pending", "uncertain"].includes(entry.status))))) throw new Error("Invalid journal");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      journal = { version: 1, hash: fingerprint(plan), batchId: plan.batchId, operations: [] };
+    if (!stored) {
+      // A missing database receipt may be a lost authority, even if a readable mirror survives.
+      try {
+        await lstat(target);
+        throw new Error("Batch receipt database is missing; preserve the JSON mirror and reconcile the original ledger");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
     }
+    const hash = fingerprint(plan);
+    const journal: Journal = stored ? JSON.parse(stored.payload) as Journal
+      : { version: 1, hash, batchId: plan.batchId, operations: [] };
+    if (journal.version !== 1 || journal.hash !== hash || journal.batchId !== plan.batchId) throw new Error("Journal does not match plan");
+    if (!Array.isArray(journal.operations) || journal.operations.some((entry, i) =>
+      entry.id !== plan.operations[i]?.id || (entry.status !== "confirmed" &&
+        (i !== journal.operations.length - 1 || !["pending", "uncertain"].includes(entry.status))))) throw new Error("Invalid journal");
     const persist = async () => {
       database!.query("INSERT INTO receipt (id, payload) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload")
         .run(JSON.stringify(journal));

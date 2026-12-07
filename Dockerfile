@@ -1,4 +1,4 @@
-FROM oven/bun:1.3.14-slim AS verify
+FROM oven/bun:1.4.5-slim AS verify
 
 WORKDIR /app
 
@@ -11,7 +11,7 @@ COPY tsconfig.json ./tsconfig.json
 
 RUN bun run typecheck && bun run test
 
-FROM oven/bun:1.3.14-slim
+FROM oven/bun:1.4.5-slim
 
 LABEL org.opencontainers.image.source="https://github.com/NadouKing/qianji-bridge" \
       org.opencontainers.image.licenses="MIT"

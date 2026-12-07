@@ -25,7 +25,7 @@ test("calendar boundaries support DST, midnight gaps and skipped dates without 8
   assert.throws(() => validateTimeZone("No/Such_Zone"));
 });
 
-test("account time zones remain isolated across concurrent calls, migrations and a legacy reader", async t => {
+test("account time zones remain isolated across concurrent calls", async t => {
   const store = new Store(":memory:"); t.after(() => store.close());
   const pat = store.ensureAdminPat("admin");
   const first = store.bindPat(pat.id, "1", "test", "test");
@@ -39,8 +39,6 @@ test("account time zones remain isolated across concurrent calls, migrations and
     assert.equal(a.timeZone, "America/New_York"); assert.equal(b.timeZone,"Asia/Shanghai");
   }
   assert.equal(store.requireAccount(first.id).timeZone,"America/New_York");
-  // Previous releases select named columns; additive timezone does not alter credentials or timestamps.
-  assert.equal((store.db.query("SELECT uid FROM accounts WHERE id = ?").get(first.id) as {uid:string}).uid,"1");
 });
 
 test("New York March budget and statistics count 31 calendar days across DST without moving stored bills",async t=>{

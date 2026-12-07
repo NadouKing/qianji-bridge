@@ -57,7 +57,7 @@ test("uncertain and partial results stop all new writes, and status never retrie
   assert.equal(writes, 1);
 });
 
-test("a legacy reimbursement receipt can continue only after its explicit upgrade rejection", async t => {
+test("an old uncertain reimbursement receipt cannot be resumed or bypassed", async t => {
   const root = mkdtempSync(join(tmpdir(), "qianji-legacy-approval-"));
   t.after(() => rmSync(root, { recursive: true }));
   const journal = new OperationJournal(root);
@@ -71,9 +71,12 @@ test("a legacy reimbursement receipt can continue only after its explicit upgrad
 
   const reopened = new OperationJournal(root);
   assert.equal((await reopened.status("uid", "legacy")).state, "uncertain");
-  const confirmed = await reopened.execute("uid", "legacy", "reimburse_bills", approved, noop, async () => result, initial);
-  assert.deepEqual(confirmed, result);
-  assert.equal((await reopened.status("uid", "legacy")).state, "confirmed");
+  const mustNotSend = async (): Promise<CallToolResult> => { throw new Error("unexpected write"); };
+  await assert.rejects(reopened.execute("uid", "legacy", "reimburse_bills", approved, noop, mustNotSend, initial),
+    (error: unknown) => error instanceof AppError && error.code === "REQUEST_ID_CONFLICT");
+  await assert.rejects(reopened.execute("uid", "new", "create_bills", {}, noop, mustNotSend),
+    (error: unknown) => error instanceof AppError && error.code === "ACCOUNT_OPERATION_PENDING");
+  assert.equal((await reopened.status("uid", "legacy")).state, "uncertain");
 });
 
 test("preflight failure is not executed, while competing journal instances cannot enter a pending write", async t => {

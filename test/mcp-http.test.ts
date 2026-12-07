@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { Client, StreamableHTTPClientTransport, UrlElicitationRequiredError } from "@modelcontextprotocol/client";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import sharp from "sharp";
 
 import { BindingTicketManager } from "../src/auth.ts";
@@ -105,7 +105,7 @@ test("MCP writes use durable receipts across connections, require IDs when enabl
   service.setBudget = async (_account, input) => { writes++; return input; };
   const input = { bookId: "1", period: { kind: "month", year: 2026, month: 1 }, target: { kind: "total" }, amount: 10 };
   for (let attempt = 0; attempt < 3; attempt++) {
-    const client = new Client({ name: "receipt-test", version: "1" });
+    const client = new Client({ name: "receipt-test", version: "1" }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
     try {
       await client.connect(transport(app, token));
       const noId = await client.callTool({ name: "set_budget", arguments: input });
@@ -124,7 +124,7 @@ test("MCP writes use durable receipts across connections, require IDs when enabl
 test("reimbursement approval resumes the same request without blocking unrelated writes", async t => {
   const root = mkdtempSync(join(tmpdir(), "qianji-reimbursement-approval-"));
   const { store, app, service, token } = setupApp({ operationsRoot: root });
-  const client = new Client({ name: "reimbursement-receipt-test", version: "1" });
+  const client = new Client({ name: "reimbursement-receipt-test", version: "1" }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
   t.after(async () => { await client.close(); await app.close(); store.close(); rmSync(root, { recursive: true }); });
   await client.connect(transport(app, token));
   const billId = "101";
@@ -162,7 +162,7 @@ test("reimbursement approval resumes the same request without blocking unrelated
 test("reconciliation CLI resumes from an MCP receipt after a lost write response", async t => {
   const root = mkdtempSync(join(tmpdir(), "qianji-cli-server-receipts-"));
   const { store, app, service, token } = setupApp({ operationsRoot: root });
-  const client = new Client({ name: "cli-receipt-test", version: "1" });
+  const client = new Client({ name: "cli-receipt-test", version: "1" }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
   t.after(async () => { await client.close(); await app.close(); store.close(); rmSync(root, { recursive: true }); });
   await client.connect(transport(app, token));
   const hash = "a".repeat(64);
@@ -446,7 +446,7 @@ function assertConnectionLinkUserMessage(message: string, url: string): void {
   assert.match(lines[2] ?? "", /^有效期至 \*\*.+（北京时间）\*\*，只能使用一次！$/);
 }
 
-test("服务器级说明同时通过新版 discover 和旧版 initialize 返回", async (t) => {
+test("服务器级说明通过 discover 返回", async (t) => {
   const { store, app, token } = setupApp();
   assert.doesNotMatch(serverInstructions, /list_pats|create_pat|delete_pat/);
   for (const [index, line] of serverInstructions.split("\n").entries()) {
@@ -469,23 +469,18 @@ test("服务器级说明同时通过新版 discover 和旧版 initialize 返回"
   assert.match(serverInstructions, /取消一笔或多笔源账单的全部报销关系.*cancel_reimbursements.*保留源账单/s);
   assert.match(serverInstructions, /WRITE_PARTIAL.*输入序号.*成功项已经写入.*不得重试/s);
   assert.match(serverInstructions, /汇率.*HALF_UP.*10 位.*换算金额.*HALF_EVEN.*2 位/s);
-  const clients = [
-    new Client(
-      { name: "instructions-modern-test", version: "1.0.0" },
-      { versionNegotiation: { mode: { pin: "2026-07-28" } } },
-    ),
-    new Client({ name: "instructions-legacy-test", version: "1.0.0" }),
-  ];
+  const client = new Client(
+    { name: "instructions-test", version: "1.0.0" },
+    { versionNegotiation: { mode: { pin: "2026-07-28" } } },
+  );
   t.after(async () => {
-    await Promise.all(clients.map((client) => client.close()));
+    await client.close();
     await app.close();
     store.close();
   });
 
-  for (const client of clients) {
-    await client.connect(transport(app, token));
-    assert.equal(client.getInstructions(), serverInstructions.trim());
-  }
+  await client.connect(transport(app, token));
+  assert.equal(client.getInstructions(), serverInstructions.trim());
 });
 
 test("普通 PAT 使用 2026-07-28 并取得当前业务工具契约", async (t) => {
@@ -938,7 +933,7 @@ test("set_budget 通过 MCP 校验必填范围、写入与回读确认", async (
   t.after(async () => { await app.close(); store.close(); });
   const accountId = store.verifyPat(token)!.accountId!;
   store.setUserCache(accountId, { id: "uid-test", viptype: -1 }, Date.now());
-  const client = new Client({ name: "budget-write", version: "1" });
+  const client = new Client({ name: "budget-write", version: "1" }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
   t.after(() => client.close()); await client.connect(transport(app, token));
   const input = { bookId: "1", period: { kind: "year", year: 2026 }, target: { kind: "total" }, amount: 120 };
   for (const bad of [{ ...input, period: undefined }, { ...input, target: undefined }, { ...input, amount: -1 }, { ...input, target: { kind: "category" } }]) {
@@ -1009,7 +1004,7 @@ test("get_budget 通过 MCP 返回已校验的只读预算结构", async (t) => 
   });
 });
 
-test("普通 PAT 默认 legacy 可协商 2025-11-25", async (t) => {
+test("拒绝只支持旧版 initialize 的 2025-11-25 客户端", async (t) => {
   const { store, app, token } = setupApp();
   t.after(async () => {
     await app.close();
@@ -1018,10 +1013,7 @@ test("普通 PAT 默认 legacy 可协商 2025-11-25", async (t) => {
   const client = new Client({ name: "legacy-test", version: "1.0.0" });
   t.after(() => client.close());
 
-  await client.connect(transport(app, token));
-  assert.equal(client.getProtocolEra(), "legacy");
-  assert.equal(client.getNegotiatedProtocolVersion(), "2025-11-25");
-  assert.equal((await client.listTools()).tools.length, BUSINESS_TOOLS.length);
+  await assert.rejects(client.connect(transport(app, token)), /Unsupported protocol version: 2025-11-25/);
 });
 
 test("MCP 输入 schema 接受边界并在进入业务逻辑前拒绝越界字段", async (t) => {
@@ -2181,7 +2173,7 @@ test("绑定返回后账单工具在后台同步完成前立即提示稍后重�
       throw new Error(`unexpected upstream path: ${path}`);
     },
   });
-  const client = new Client({ name: "initial-sync-gate", version: "1.0.0" });
+  const client = new Client({ name: "initial-sync-gate", version: "1.0.0" }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
   t.after(async () => {
     releasePull();
     await client.close();
@@ -2362,8 +2354,8 @@ test("主动连接工具签发链接，解绑仅在最后一个 PAT 时级联本
   }]);
   const pendingTicket = bindingTickets.issue(first.id).token;
   const clients = [
-    new Client({ name: "disconnect-first", version: "1.0.0" }),
-    new Client({ name: "disconnect-second", version: "1.0.0" }),
+    new Client({ name: "disconnect-first", version: "1.0.0" }, { versionNegotiation: { mode: { pin: "2026-07-28" } } }),
+    new Client({ name: "disconnect-second", version: "1.0.0" }, { versionNegotiation: { mode: { pin: "2026-07-28" } } }),
   ];
   t.after(async () => {
     await Promise.all(clients.map((client) => client.close()));
@@ -2450,106 +2442,82 @@ test("同一 PAT 的并发绑定只允许一个请求进入上游", async () => 
   );
 });
 
-for (const protocol of ["2026-07-28", "2025-11-25"] as const) {
-  for (const scenario of [
-    { name: "未绑定 PAT", bound: false, tokenExpired: false },
-    { name: "钱迹 Token 失效", bound: true, tokenExpired: true },
-  ] as const) {
-    test(`${scenario.name}，在 ${protocol} 下通过 URL Elicitation 连接后继续业务调用`, async (t) => {
-      let bookCalls = 0;
-      const { store, app, token } = setupApp({
-        bound: scenario.bound,
-        fetch: async (input) => {
-          const path = new URL(input instanceof Request ? input.url : input).pathname;
-          if (path === "/account/login") {
-            return Response.json({ ec: 200, data: { user: { id: scenario.bound ? "uid-test" : "elicited-uid" }, token: "elicited-utoken" } });
+for (const scenario of [
+  { name: "未绑定 PAT", bound: false, tokenExpired: false },
+  { name: "钱迹 Token 失效", bound: true, tokenExpired: true },
+] as const) {
+  test(`${scenario.name}，通过 URL Elicitation 连接后继续业务调用`, async (t) => {
+    let bookCalls = 0;
+    const { store, app, token } = setupApp({
+      bound: scenario.bound,
+      fetch: async (input) => {
+        const path = new URL(input instanceof Request ? input.url : input).pathname;
+        if (path === "/account/login") {
+          return Response.json({ ec: 200, data: { user: { id: scenario.bound ? "uid-test" : "elicited-uid" }, token: "elicited-utoken" } });
+        }
+        const initialization = connectionInitializationResponse(path, scenario.bound ? "uid-test" : "elicited-uid");
+        if (initialization) return initialization;
+        if (path === "/book/list") {
+          bookCalls += 1;
+          if (scenario.tokenExpired && bookCalls === 1) {
+            return Response.json({ ec: 401, em: "登录状态已过期" });
           }
-          const initialization = connectionInitializationResponse(path, scenario.bound ? "uid-test" : "elicited-uid");
-          if (initialization) return initialization;
-          if (path === "/book/list") {
-            bookCalls += 1;
-            if (scenario.tokenExpired && bookCalls === 1) {
-              return Response.json({ ec: 401, em: "登录状态已过期" });
-            }
-            return Response.json({ ec: 200, data: { list: [] } });
-          }
-          throw new Error(`unexpected upstream path: ${path}`);
-        },
-      });
-      t.after(async () => {
-        await app.close();
-        store.close();
-      });
-      const client = new Client(
-        { name: `elicitation-${protocol}-${scenario.tokenExpired ? "expired" : "unbound"}`, version: "1.0.0" },
-        {
-          capabilities: { elicitation: { url: {} } },
-          ...(protocol === "2026-07-28" ? { versionNegotiation: { mode: { pin: protocol } } } : {}),
-        },
-      );
-      t.after(() => client.close());
-      let elicitationCount = 0;
-      const connectAccount = async (url: string): Promise<void> => {
-        const connectUrl = new URL(url);
-        assert.equal(connectUrl.origin + connectUrl.pathname, "http://test.local/connect");
-        assert.equal(url.includes(token), false);
-        assert.equal(connectUrl.hash, "");
-        const ticket = connectUrl.searchParams.get("ticket") ?? "";
-        assert.match(ticket, /^[a-f0-9]{64}$/);
-        assert.deepEqual([...connectUrl.searchParams.keys()], ["ticket"]);
-        const page = await app.fetch(httpRequest(connectUrl.href));
-        const pageHtml = await page.text();
-        assert.match(pageHtml, /const initialState=\{"status":"valid","mode":"initial","expiresAtMs":\d+,"remainingMs":\d+\}/);
-        assert.equal(pageHtml.includes(ticket), false);
-        connectUrl.search = "";
-        const response = await app.fetch(httpRequest(connectUrl.href, {
-          method: "POST",
-          headers: { authorization: `Bearer ${ticket}`, "content-type": "application/json" },
-          body: JSON.stringify({ login: "x", password: md5("y") }),
-        }));
-        assert.equal(response.status, 200);
-      };
-      client.setRequestHandler("elicitation/create", async (request) => {
-        elicitationCount += 1;
-        assert.equal(request.params.mode, "url");
-        assert.match(request.params.message, scenario.tokenExpired ? /登录状态已失效/ : /连接钱迹账号/);
-        assert.equal(request.params.message.includes(connectionDeliveryInstruction), false);
-        assertConnectionLinkUserMessage(request.params.message, request.params.url);
-        await connectAccount(request.params.url);
-        return { action: "accept" };
-      });
-
-      await client.connect(transport(app, token));
-      if (protocol === "2025-11-25") {
-        let connectUrl = "";
-        await assert.rejects(
-          () => client.callTool({ name: "list_books", arguments: {} }),
-          (error: unknown) => {
-            assert.equal(error instanceof UrlElicitationRequiredError, true);
-            if (!(error instanceof UrlElicitationRequiredError)) return false;
-            connectUrl = error.elicitations[0]?.url ?? "";
-            assert.match(error.message, /http:\/\/test\.local\/connect/);
-            assert.match(
-              error.elicitations[0]?.message ?? "",
-              scenario.tokenExpired ? /登录状态已失效/ : /连接钱迹账号/,
-            );
-            assert.equal((error.elicitations[0]?.message ?? "").includes(connectionDeliveryInstruction), false);
-            assert.equal(error.message.includes(connectionDeliveryInstruction), false);
-            assertConnectionLinkUserMessage(error.elicitations[0]?.message ?? "", connectUrl);
-            assertConnectionLinkUserMessage(error.message, connectUrl);
-            return true;
-          },
-        );
-        await connectAccount(connectUrl);
-      }
-      const result = await client.callTool({ name: "list_books", arguments: {} });
-      assert.equal(result.isError, undefined, JSON.stringify(result));
-      assert.deepEqual(result.structuredContent, { results: [] });
-      assert.equal(elicitationCount, protocol === "2026-07-28" ? 1 : 0);
-      assert.equal(store.verifyPat(token)?.uid, scenario.bound ? "uid-test" : "elicited-uid");
-      assert.equal(bookCalls, scenario.tokenExpired ? 2 : 1);
+          return Response.json({ ec: 200, data: { list: [] } });
+        }
+        throw new Error(`unexpected upstream path: ${path}`);
+      },
     });
-  }
+    t.after(async () => {
+      await app.close();
+      store.close();
+    });
+    const client = new Client(
+      { name: `elicitation-${scenario.tokenExpired ? "expired" : "unbound"}`, version: "1.0.0" },
+      {
+        capabilities: { elicitation: { url: {} } },
+        versionNegotiation: { mode: { pin: "2026-07-28" } },
+      },
+    );
+    t.after(() => client.close());
+    let elicitationCount = 0;
+    const connectAccount = async (url: string): Promise<void> => {
+      const connectUrl = new URL(url);
+      assert.equal(connectUrl.origin + connectUrl.pathname, "http://test.local/connect");
+      assert.equal(url.includes(token), false);
+      assert.equal(connectUrl.hash, "");
+      const ticket = connectUrl.searchParams.get("ticket") ?? "";
+      assert.match(ticket, /^[a-f0-9]{64}$/);
+      assert.deepEqual([...connectUrl.searchParams.keys()], ["ticket"]);
+      const page = await app.fetch(httpRequest(connectUrl.href));
+      const pageHtml = await page.text();
+      assert.match(pageHtml, /const initialState=\{"status":"valid","mode":"initial","expiresAtMs":\d+,"remainingMs":\d+\}/);
+      assert.equal(pageHtml.includes(ticket), false);
+      connectUrl.search = "";
+      const response = await app.fetch(httpRequest(connectUrl.href, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ticket}`, "content-type": "application/json" },
+        body: JSON.stringify({ login: "x", password: md5("y") }),
+      }));
+      assert.equal(response.status, 200);
+    };
+    client.setRequestHandler("elicitation/create", async (request) => {
+      elicitationCount += 1;
+      assert.equal(request.params.mode, "url");
+      assert.match(request.params.message, scenario.tokenExpired ? /登录状态已失效/ : /连接钱迹账号/);
+      assert.equal(request.params.message.includes(connectionDeliveryInstruction), false);
+      assertConnectionLinkUserMessage(request.params.message, request.params.url);
+      await connectAccount(request.params.url);
+      return { action: "accept" };
+    });
+
+    await client.connect(transport(app, token));
+    const result = await client.callTool({ name: "list_books", arguments: {} });
+    assert.equal(result.isError, undefined, JSON.stringify(result));
+    assert.deepEqual(result.structuredContent, { results: [] });
+    assert.equal(elicitationCount, 1);
+    assert.equal(store.verifyPat(token)?.uid, scenario.bound ? "uid-test" : "elicited-uid");
+    assert.equal(bookCalls, scenario.tokenExpired ? 2 : 1);
+  });
 }
 
 test("配置统一使用 QIANJI_MCP 前缀，允许 HTTP 并拒绝关闭上游 TLS 校验", () => {

@@ -2,6 +2,7 @@
 import csv
 import importlib.util
 import io
+import random
 import tempfile
 import unittest
 import zipfile
@@ -43,19 +44,38 @@ class ReaderTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "cent"):
                 reader.parse(self.csv_file(folder, amount="3.211"))
 
-    def test_fallback_identity_ignores_row_location(self):
+    def test_fallback_identity_survives_export_layout_and_rejects_duplicates(self):
+        rng = random.Random(0x51A1C0DE)
+        headers = [
+            ["交易时间", "交易分类", "交易对方", "商品说明", "收/支", "金额", "收/付款方式", "交易状态", "交易订单号"],
+            ["交易时间", "交易类型", "交易对方", "商品", "收/支", "金额(元)", "支付方式", "当前状态", "交易单号"],
+        ]
         with tempfile.TemporaryDirectory() as folder:
-            path = self.csv_file(folder, duplicate=True)
-            path.write_bytes(path.read_bytes().replace(b"fixture-order", b""))
-            with self.assertRaisesRegex(ValueError, "Duplicate"):
-                reader.parse(path)
-            path = self.csv_file(folder)
-            path.write_bytes(path.read_bytes().replace(b"fixture-order", b""))
-            first = reader.parse(path)["records"][0]
-            path.write_bytes(b"\n" + path.read_bytes())
-            second = reader.parse(path)["records"][0]
-            self.assertNotEqual(first["sourceRow"], second["sourceRow"])
-            self.assertEqual(first["id"], second["id"])
+            path = Path(folder) / "fixture.csv"
+
+            def parse_rows(header, rows, prefix=0, encoding="utf-8-sig"):
+                content = io.StringIO(newline="")
+                writer = csv.writer(content)
+                writer.writerows([["账单说明"]] * prefix + [header, *rows])
+                path.write_bytes(content.getvalue().encode(encoding))
+                return reader.parse(path)["records"]
+
+            for index in range(128):
+                header = headers[index % len(headers)]
+                status = "交易成功" if index % 2 == 0 else "支付成功"
+                cents = rng.randint(1, 100_000)
+                first = ["2024-01-02 08:00:00", "其他", "测试商户", "测试、商品", "支出",
+                         f"{cents // 100}.{cents % 100:02d}", "测试银行卡", status, ""]
+                second = [*first]
+                second[5] = f"{(cents + 1) // 100}.{(cents + 1) % 100:02d}"
+                with self.subTest(index=index, cents=cents):
+                    before = parse_rows(header, [first, second])
+                    after = parse_rows(header, [second, first], rng.randint(1, 12), "gb18030")
+                    self.assertNotEqual(before[0]["sourceRow"], after[1]["sourceRow"])
+                    self.assertNotEqual(before[0]["id"], before[1]["id"])
+                    self.assertEqual([row["id"] for row in before], [row["id"] for row in reversed(after)])
+                    with self.assertRaisesRegex(ValueError, "Duplicate"):
+                        parse_rows(header, [first, first])
 
     def test_xlsx_sheet_relationships_shared_strings_and_source_rows(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -1,5 +1,6 @@
-/** 单实例部署使用的权威 SQLite Schema。 */
-export const SCHEMA = `
+import type { Database } from "bun:sqlite";
+
+const SCHEMA = `
 CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY,
   uid TEXT NOT NULL UNIQUE,
@@ -10,8 +11,7 @@ CREATE TABLE IF NOT EXISTS accounts (
   updated_at INTEGER NOT NULL,
   user_json TEXT,
   user_refreshed_at_ms INTEGER,
-  write_quota_date TEXT,
-  write_quota_used INTEGER NOT NULL DEFAULT 0 CHECK (write_quota_used >= 0)
+  time_zone TEXT NOT NULL DEFAULT 'Asia/Shanghai'
 );
 
 CREATE TABLE IF NOT EXISTS pats (
@@ -58,3 +58,26 @@ CREATE TABLE IF NOT EXISTS bills (
 CREATE INDEX IF NOT EXISTS bills_query_idx
   ON bills(account_id, time DESC, id DESC);
 `;
+
+/** Existing databases must already have the current layout. Never rewrite an old database at startup. */
+export function initializeSqliteSchema(db: Database): void {
+  const definitions = new Map(db.query<{ name: string; sql: string }, []>(
+    "SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
+  ).all().map(({ name, sql }) => [name, sql]));
+  if (definitions.size === 0) {
+    db.transaction(() => db.exec(SCHEMA)).immediate();
+    return;
+  }
+
+  const columns = (table: "accounts" | "pats" | "sync_state") => new Set(db.query<{ name: string }, []>(
+    "PRAGMA table_info(" + table + ")",
+  ).all().map(({ name }) => name));
+  const accountColumns = columns("accounts");
+  const syncColumns = columns("sync_state");
+  if (!["accounts", "pats", "sync_state", "catalog_cache", "bills"].every(name => definitions.has(name)) ||
+      !["login_identifier", "user_json", "user_refreshed_at_ms", "time_zone"].every(name => accountColumns.has(name)) ||
+      !syncColumns.has("lasttimes_json") || syncColumns.has("bookid") || columns("pats").has("scopes") ||
+      !definitions.get("catalog_cache")!.includes("'currencies'")) {
+    throw new Error("Unsupported SQLite schema: migrate with the previous qianji-bridge release before upgrading");
+  }
+}

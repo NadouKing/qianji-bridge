@@ -1877,7 +1877,7 @@ export class MoneyTrackService {
         await this.confirmWrite(() => this.saveConfirmedBillsAndSync(account, returned));
         const confirmedSource = await this.store.getBill(account.id, sourceId);
         if (!confirmedSource) throw writeConfirmationFailed("退款后同步未确认源账单");
-        const relationships = refundRelationshipMap(cachedBillObject(confirmedSource));
+        const relationships = await this.confirmWrite(() => refundRelationshipMap(cachedBillObject(confirmedSource)));
         const candidates = await Promise.all([...relationships.keys()]
           .filter((id) => !previousRefundIds.has(id))
           .map(async (id) => ({ id, row: await this.store.getBill(account.id, id) })));
@@ -2035,7 +2035,7 @@ export class MoneyTrackService {
           this.store.getBill(account.id, sourceId),
           this.store.getBill(account.id, relatedId),
         ]);
-        const sourceRelationships = source && (relation === "refund"
+        const sourceRelationships = source && await this.confirmWrite(() => relation === "refund"
           ? refundRelationshipMap(cachedBillObject(source))
           : reimbursementRelationshipMap(cachedBillObject(source)));
         if (
@@ -2474,6 +2474,7 @@ export class MoneyTrackService {
       if (!row) throw new AppError("BILL_NOT_FOUND", "账单不存在", 404);
       const raw = cachedBillObject(row), before = publicBill(raw);
       requireOwnedBill(raw, account.uid, true);
+      refundRelationshipMap(raw);
       if (![0, 1, 5, 10, 11].includes(Number(raw.type)) || before.categoryId !== input.expectedCategoryId) {
         throw new AppError("RECOVERY_CATEGORY_CONFLICT", "类型或预期当前分类不符", 409);
       }
@@ -2609,6 +2610,7 @@ export class MoneyTrackService {
       if (!sourceRow) throw new AppError("BILL_NOT_FOUND", "报销源账单不存在", 404);
       const source = cachedBillObject(sourceRow), originalSource = publicBill(source);
       requireOwnedBill(source, account.uid, true);
+      refundRelationshipMap(source);
       const relationships = reimbursementRelationshipMap(source);
       if (Number(source.type) !== 5 || relationships.size !== 1 || !relationships.has(id)
         || String(source.bookid) !== String(child.bookid)) throw new AppError("RECOVERY_RELATIONSHIP_CONFLICT", "报销关系不符合单条恢复条件");
@@ -2778,6 +2780,7 @@ export class MoneyTrackService {
         const original = backup?.bills[index] ?? current;
         if (!original || String(original.id) !== id) throw new AppError("RECOVERY_BILL_MISSING", "原始账单不存在", 404);
         requireOwnedBill(original, account.uid, true);
+        refundRelationshipMap(original);
         if ([6, 7].includes(Number(original.type))) {
           throw new AppError("RECOVERY_DEBT_TOOL_REQUIRED", "借贷起始记录必须使用 recover_debt_wallet，同时恢复并核验起始账单和借贷资金账户");
         }
@@ -2971,9 +2974,9 @@ export class MoneyTrackService {
   }
 
   /** 将远端写入后的本地确认失败转换为可恢复的稳定错误。 */
-  private async confirmWrite(confirm: () => Promise<void>): Promise<void> {
+  private async confirmWrite<T>(confirm: () => T | Promise<T>): Promise<T> {
     try {
-      await confirm();
+      return await confirm();
     } catch (error) {
       throw writeConfirmationFailed(`远端已成功写入，但本地缓存确认失败：${safeError(error).message}`);
     }

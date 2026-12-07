@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -70,23 +69,6 @@ test("PAT 明文、备注和映射入库，过期或物理删除后立即失效"
   assert.deepEqual(store.deletePat(pat.id), { localDataDeleted: false });
   assert.equal(store.verifyPat(pat.token, now), undefined);
   assert.equal(store.deletePat(store.verifyPat(ADMIN_PAT)!.id), undefined);
-});
-
-test("旧数据库启动时移除 scopes 列并保留 PAT 与账号映射", (t) => {
-  const directory = mkdtempSync(join(tmpdir(), "qianji-scope-migration-"));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const path = join(directory, "qianji.db");
-  const legacy = new Store(path);
-  legacy.db.exec("ALTER TABLE pats ADD COLUMN scopes TEXT NOT NULL DEFAULT '[]'");
-  const pat = legacy.createPat("旧版 PAT", null);
-  const account = legacy.bindPat(pat.id, "legacy-uid", "legacy-token", "LEGACY-DEVICE");
-  legacy.close();
-
-  const migrated = new Store(path);
-  t.after(() => migrated.close());
-  const columns = migrated.db.prepare("PRAGMA table_info(pats)").all() as Record<string, unknown>[];
-  assert.equal(columns.some(({ name }) => name === "scopes"), false);
-  assert.equal(migrated.verifyPat(pat.token)?.accountId, account.id);
 });
 
 test("删除最后一枚普通 PAT 时才级联清理账号缓存", (t) => {
@@ -209,89 +191,6 @@ test("旧缓存中的数字标签可用字符串 tag_id 过滤", (t) => {
   assert.equal(store.listBills(account.id, { tagId: "123", limit: 20 }).length, 1);
 });
 
-test("旧同步游标迁移为账号唯一游标并删除退休目录缓存表", (t) => {
-  const directory = mkdtempSync(join(tmpdir(), "qianji-sync-migration-"));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const path = join(directory, "qianji.db");
-  const initial = new Store(path);
-  const pat = initial.createPat("迁移测试", null);
-  const account = initial.bindPat(pat.id, "uid-migration", "token-migration", "device-migration");
-  initial.close();
-
-  const legacy = new Database(path);
-  legacy.exec(`
-    PRAGMA foreign_keys = ON;
-    DROP TABLE sync_state;
-    CREATE TABLE sync_state (
-      account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-      bookid INTEGER NOT NULL,
-      lasttimes_json TEXT NOT NULL,
-      synced_at INTEGER NOT NULL,
-      PRIMARY KEY (account_id, bookid)
-    );
-    INSERT INTO sync_state VALUES (${account.id}, -1, '{"cursor":7}', 1770000000);
-    INSERT INTO sync_state VALUES (${account.id}, 1, '{"cursor":99}', 1770000001);
-    CREATE TABLE books (id INTEGER);
-    CREATE TABLE assets (id INTEGER);
-    CREATE TABLE categories (id INTEGER);
-    CREATE TABLE tags (id INTEGER);
-  `);
-  legacy.close();
-
-  const migrated = new Store(path);
-  t.after(() => migrated.close());
-  assert.equal(migrated.verifyPat(pat.token)?.accountId, account.id);
-  assert.deepEqual(migrated.getSyncState(account.id), { cursor: 7 });
-  assert.equal(Number((migrated.db.prepare("SELECT COUNT(*) AS count FROM sync_state").get() as { count: number | bigint }).count), 1);
-  const columns = migrated.db.prepare("PRAGMA table_info(sync_state)").all() as Array<{ name: string }>;
-  assert.deepEqual(columns.map(({ name }) => name), ["account_id", "lasttimes_json"]);
-  const tables = migrated.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>;
-  for (const retired of ["books", "assets", "categories", "tags"]) {
-    assert.equal(tables.some(({ name }) => name === retired), false);
-  }
-  assert.deepEqual(
-    tables.map(({ name }) => name).filter((name) => !name.startsWith("sqlite_")).sort(),
-    ["accounts", "bills", "catalog_cache", "pats", "sync_state"],
-  );
-});
-
-test("SQLite 目录约束迁移保留旧快照并允许内部币种缓存", (t) => {
-  const directory = mkdtempSync(join(tmpdir(), "qianji-catalog-migration-"));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const path = join(directory, "qianji.db");
-  const initial = new Store(path);
-  const pat = initial.createPat("目录迁移", null);
-  const account = initial.bindPat(pat.id, "uid-catalog", "token-catalog", "device-catalog");
-  initial.setCatalogCache(account.id, "tags", "", [{ id: "tag-1" }], 123);
-  initial.close();
-
-  const legacy = new Database(path);
-  legacy.exec(`
-    PRAGMA foreign_keys = OFF;
-    ALTER TABLE catalog_cache RENAME TO catalog_cache_current;
-    CREATE TABLE catalog_cache (
-      account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-      kind TEXT NOT NULL CHECK (kind IN ('books', 'assets', 'categories', 'tags')),
-      scope TEXT NOT NULL,
-      data_json TEXT NOT NULL,
-      refreshed_at_ms INTEGER NOT NULL,
-      PRIMARY KEY (account_id, kind, scope)
-    );
-    INSERT INTO catalog_cache SELECT * FROM catalog_cache_current;
-    DROP TABLE catalog_cache_current;
-  `);
-  legacy.close();
-
-  const migrated = new Store(path);
-  t.after(() => migrated.close());
-  assert.equal(migrated.getCatalogCache(account.id, "tags")?.data[0]?.id, "tag-1");
-  migrated.setCatalogCache(account.id, "currencies", "", [{ symbol: "CNY", baseprice: 1 }], 456);
-  assert.equal(migrated.getCatalogCache(account.id, "currencies")?.data[0]?.symbol, "CNY");
-  const definition = migrated.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'catalog_cache'")
-    .get() as { sql: string };
-  assert.match(definition.sql, /'currencies'/);
-});
-
 test("SQLite 权限以及 PAT、账号映射在重启后保持，且不改已有目录权限", (t) => {
   const directory = mkdtempSync(join(tmpdir(), "qianji-store-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -383,62 +282,31 @@ test("bun:sqlite 保持 WAL、外键、事务回滚和 64 位业务 ID 精度", 
   });
 });
 
-test("旧 accounts 表升级后具备登录标识、用户缓存与 UID 共享额度列", (t) => {
-  const directory = mkdtempSync(join(tmpdir(), "qianji-account-cache-migration-"));
+test("SQLite refuses old schemas without changing existing tables or accounts", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "qianji-unsupported-schema-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const path = join(directory, "qianji.db");
-  const legacy = new Database(path);
-  legacy.exec(`
-    CREATE TABLE accounts (
-      id INTEGER PRIMARY KEY,
-      uid TEXT NOT NULL UNIQUE,
-      utoken TEXT NOT NULL,
-      devid TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    );
-    INSERT INTO accounts VALUES (1, 'legacy-user', 'legacy-token', 'LEGACY-DEVICE', 1, 1);
-  `);
-  legacy.close();
+  const oldLayouts = [
+    "ALTER TABLE accounts DROP COLUMN time_zone",
+    "ALTER TABLE pats ADD COLUMN scopes TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE sync_state ADD COLUMN bookid INTEGER",
+    "DROP TABLE catalog_cache; CREATE TABLE catalog_cache (kind TEXT CHECK (kind IN ('books', 'assets', 'categories', 'tags')))",
+  ];
+  for (const [index, oldLayout] of oldLayouts.entries()) {
+    const path = join(directory, "qianji-" + index + ".db");
+    const fixture = new Store(path);
+    const pat = fixture.createPat("fixture", null);
+    fixture.bindPat(pat.id, "account-fixture", "upstream-fixture", "device-fixture");
+    fixture.db.exec(oldLayout);
+    const before = fixture.db.query("SELECT name, sql FROM sqlite_schema ORDER BY name").all();
+    fixture.close();
 
-  const migrated = new Store(path);
-  t.after(() => migrated.close());
-  const columns = migrated.db.prepare("PRAGMA table_info(accounts)").all() as Array<{ name: string }>;
-  assert.deepEqual(columns.map(({ name }) => name), [
-    "id",
-    "uid",
-    "utoken",
-    "devid",
-    "created_at",
-    "updated_at",
-    "user_json",
-    "user_refreshed_at_ms",
-    "write_quota_date",
-    "time_zone",
-    "write_quota_used",
-    "login_identifier",
-  ]);
-  const row = migrated.db.prepare(`
-    SELECT user_json, user_refreshed_at_ms, write_quota_date, write_quota_used, login_identifier
-    FROM accounts WHERE id = 1
-  `).get() as Record<string, unknown>;
-  assert.deepEqual(row, {
-    user_json: null,
-    user_refreshed_at_ms: null,
-    write_quota_date: null,
-    write_quota_used: 0n,
-    login_identifier: null,
-  });
-  assert.equal(migrated.requireAccount(1).timeZone,"Asia/Shanghai");
-  migrated.setTimeZone(1,"America/New_York");
-  migrated.db.prepare("UPDATE accounts SET write_quota_date=?,write_quota_used=? WHERE id=?").run("fixture",3,1);
-  const moduleUrl=new URL("../src/data-store.ts",import.meta.url).href;
-  for(let round=0;round<3;round++) {
-    const script=`import {Store} from ${JSON.stringify(moduleUrl)};
-      const store=new Store(process.argv[1]);
-      if(store.requireAccount(1).timeZone!=='America/New_York'||Number(store.db.query('SELECT write_quota_used AS used FROM accounts WHERE id=1').get().used)!==3) process.exit(1);
-      store.close();`;
-    const child=spawnSync(process.execPath,["-e",script,path],{encoding:"utf8"});
-    assert.equal(child.status,0,child.stderr);
+    assert.throws(() => new Store(path), /Unsupported SQLite schema/);
+    const reopened = new Database(path, { readonly: true });
+    try {
+      assert.deepEqual(reopened.query("SELECT name, sql FROM sqlite_schema ORDER BY name").all(), before);
+      assert.deepEqual(reopened.query("SELECT uid FROM accounts").all(), [{ uid: "account-fixture" }]);
+    } finally {
+      reopened.close();
+    }
   }
 });

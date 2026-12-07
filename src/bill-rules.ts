@@ -429,19 +429,20 @@ function numericAmount(value: unknown): number | undefined {
   return Number.isFinite(result) ? result : undefined;
 }
 
-/** 按官方兼容顺序读取新旧退款关系。 */
+/** Detect records that need App-side review without reconstructing old refund amounts. */
+export function hasLegacyRefundMarker(extra: Record<string, unknown>): boolean {
+  const id = isRawJsonNumber(extra.refundid) ? JSON.stringify(extra.refundid) : String(extra.refundid ?? "");
+  return !["", "-1", "0"].includes(id);
+}
+
+/** Refund-sensitive operations require verified relationships in the current map. */
 export function refundRelationshipMap(raw: Record<string, unknown>): Map<string, number> {
   const extra = billExtra(raw);
   const current = relationshipMap(extra.rfds);
-  if (current.size > 0) return current;
-  const legacyId = isRawJsonNumber(extra.refundid) ? JSON.stringify(extra.refundid) : String(extra.refundid ?? "");
-  if (["", "-1", "0"].includes(legacyId)) return new Map();
-  const refundId = publicBillId("id", legacyId);
-  const money = numericAmount(extra.refundv);
-  if (money === undefined || money < 0) {
-    throw new AppError("QIANJI_RESPONSE_INVALID", "钱迹旧版退款关联金额无效", 502);
+  if (current.size === 0 && hasLegacyRefundMarker(extra)) {
+    throw new AppError("LEGACY_REFUND_RELATION", "此账单只有旧版退款标记，请先在钱迹 App 核对退款关系");
   }
-  return money === 0 ? new Map() : new Map([[refundId, money]]);
+  return current;
 }
 
 /** 读取新版报销关系，旧版只提供是否已报销标记，没有子账单 ID。 */
@@ -450,7 +451,8 @@ export function reimbursementRelationshipMap(raw: Record<string, unknown>): Map<
 }
 
 export function hasRefund(raw: Record<string, unknown>): boolean {
-  return refundRelationshipMap(raw).size > 0;
+  const extra = billExtra(raw);
+  return relationshipMap(extra.rfds).size > 0 || hasLegacyRefundMarker(extra);
 }
 
 export function hasReimbursement(raw: Record<string, unknown>): boolean {

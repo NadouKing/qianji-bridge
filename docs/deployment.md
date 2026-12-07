@@ -16,7 +16,7 @@ bun -e "import { randomBytes } from 'node:crypto'; console.log('mt_pat_' + rando
 
 ### 2. 启动服务
 
-个人本地使用可以直接运行源码，需要 Bun 1.3.14 或更高版本。在仓库根目录执行：
+个人本地使用可以直接运行源码，需要 Bun 1.4.5 或更高版本。在仓库根目录执行：
 
 ```bash
 bun install --frozen-lockfile
@@ -80,7 +80,7 @@ http://127.0.0.1:3000/mcp
 Authorization: Bearer mt_pat_...
 ```
 
-MCP Client 必须支持配置自定义 `Authorization` Header。
+MCP 客户端须支持 2026-07-28 版本、Streamable HTTP 和自定义 `Authorization` 头。部署前先验证待使用的客户端能完成 `server/discover`。
 
 首次调用业务工具时，支持 URL Elicitation 的 Client 会返回钱迹账号连接链接，链接只关联当前 PAT，10 分钟内有效，绑定成功后立即失效，请在有效期内打开并登录。
 
@@ -147,8 +147,8 @@ https://qianjiga.litangkj.com
 
 ### 升级与回退
 
-账号时区通过兼容新增的 `accounts.time_zone` 列保存，默认 Asia/Shanghai；旧的写入配额列保留。SQLite 升级使用事务，重复启动不会改写已保存时区；服务端数据库使用可重入的新增列步骤，仍仅支持单实例启动。旧版按具名列读取能继续使用保留字段，但回退后日期口径回到旧版规则，写入次数限制也可能恢复。
+部署前备份现有数据库。在数据库的隔离副本上先启动验证。新建 SQLite、PostgreSQL 和 MySQL 数据库直接使用当前结构，账号时区默认为 Asia/Shanghai。升级现有数据库时，须先用仍包含迁移功能的 [PR #14 版本](https://github.com/NadouKing/qianji-bridge/pull/14) 完成迁移。当前版本发现缺少时区等现行结构时会中止启动。已有库的旧配额列保留原样，新建库省略这些列。
 
-持久回执保存在独立私人目录，应用数据库回退时保留它。回退到不支持当前回执状态的旧版期间应停止业务写入。不要跨主机复制一份回执后同时写同一账号。
+持久回执保存在独立私人目录，应用数据库回退时保留它。升级前，如有早期版本以 `uncertain` 记录的报销迁移请求，先在原版本按原请求核实和处理。回退到不支持当前回执状态的旧版期间应停止业务写入。不要跨主机复制一份回执后同时写同一账号。
 
 图片解码依赖 sharp 的平台二进制，安装时保留锁文件和对应平台的可选依赖。验证记录见[工具与能力说明](features.md#验证范围与已知限制)。

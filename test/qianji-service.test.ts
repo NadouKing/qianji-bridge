@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 
 import {
   hasReimbursement,
@@ -737,14 +736,13 @@ test("预算查询省略 bookId 时仍使用默认账本的自定义月配置", 
   assert.equal(form?.get("range"), "m15");
 });
 
-test("旧版退款与报销关系只补足官方已提供的信息", () => {
+test("仅当前退款关系可计算，旧报销标记仍阻挡敏感修改", () => {
   const refundId = "1770000000000999991";
-  assert.deepEqual([...refundRelationshipMap({ extra: { refundid: refundId, refundv: 3 } })], [[refundId, 3]]);
   assert.equal(hasReimbursement({ type: 5, extra: { baoxiaoed: 1 } }), true);
   assert.deepEqual([...refundRelationshipMap({ extra: { rfds: { [refundId]: 4 }, refundid: "1770000000000999992", refundv: 2 } })], [[refundId, 4]]);
   assert.throws(
-    () => refundRelationshipMap({ extra: { refundid: "invalid", refundv: 2 } }),
-    (error) => error instanceof AppError && error.code === "QIANJI_RESPONSE_INVALID",
+    () => refundRelationshipMap({ extra: { refundid: refundId, refundv: 2 } }),
+    (error) => error instanceof AppError && error.code === "LEGACY_REFUND_RELATION",
   );
 });
 
@@ -771,22 +769,6 @@ test("PAT 同账号重登门禁与共享解绑在事务中保留或级联本地�
   assert.equal(store.verifyPat(second.token)?.accountId, null);
   assert.throws(() => store.requireAccount(account.id), (error) => error instanceof AppError && error.code === "QIANJI_ACCOUNT_NOT_BOUND");
   store.close();
-});
-
-test("SQLite 旧账号表启动时幂等增加登录标识列", (t) => {
-  const root = mkdtempSync(join(tmpdir(), "qianji-migrate-"));
-  const path = join(root, "legacy.db");
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const legacy = new Database(path);
-  legacy.exec("CREATE TABLE accounts (id INTEGER PRIMARY KEY, uid TEXT NOT NULL UNIQUE, utoken TEXT NOT NULL, devid TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
-  legacy.close();
-  const store = new Store(path);
-  const columns = (store.db.prepare("PRAGMA table_info(accounts)").all() as Array<{ name: string }>).map(({ name }) => name);
-  assert.equal(columns.includes("login_identifier"), true);
-  store.close();
-  const reopened = new Store(path);
-  assert.equal((reopened.db.prepare("PRAGMA table_info(accounts)").all() as Array<{ name: string }>).filter(({ name }) => name === "login_identifier").length, 1);
-  reopened.close();
 });
 
 function setup(): { store: Store; accountId: number; account: QianjiAccount } {
@@ -999,8 +981,6 @@ test("用户信息按 4 小时缓存并实时计算 VIP 起止边界", async (t)
   assert.equal("phone" in active, false);
   assert.equal(initCalls, 0);
 
-  store.db.prepare("UPDATE accounts SET write_quota_date = ?, write_quota_used = 4 WHERE id = ?")
-    .run("2099-01-01", account.id);
   now = vipEnd * 1000;
   const expired = await service.getUserInfo(accountId);
   assert.equal(expired.isVip, false);
@@ -1048,7 +1028,7 @@ test("旧用户缓存缺少币种配置时只强制初始化一次", async (t) =
   assert.equal(initCalls, 1);
 });
 
-test("VIP 与非 VIP 在共享写边界使用不同标签上限，VIP 不更新额度", async (t) => {
+test("VIP 与非 VIP 在共享写边界使用不同标签上限", async (t) => {
   const { store, accountId, account } = setup();
   t.after(() => store.close());
   const now = 1_770_000_000_000;
@@ -1074,8 +1054,6 @@ test("VIP 与非 VIP 在共享写边界使用不同标签上限，VIP 不更新�
     vipstart: Math.floor(now / 1000) - 1,
     vipend: Math.floor(now / 1000) + 3600,
   }, now);
-  store.db.prepare("UPDATE accounts SET write_quota_date = '2026-02-02', write_quota_used = 5 WHERE id = ?")
-    .run(account.id);
   const created = await createOneBill(service, accountId, {
     bookId: "1",
     type: 0,
@@ -1084,7 +1062,6 @@ test("VIP 与非 VIP 在共享写边界使用不同标签上限，VIP 不更新�
     tagIds: tagIds.slice(0, 8),
   });
   assert.deepEqual(created.tagIds, tagIds.slice(0, 8));
-  assert.deepEqual(store.db.query("SELECT write_quota_date AS date, write_quota_used AS used FROM accounts WHERE id=?").get(account.id), { date: "2026-02-02", used: 5n });
   await assert.rejects(
     createOneBill(service, accountId, {
       bookId: "1",
@@ -1104,6 +1081,7 @@ test("历史额度已耗尽仍可并发写入且不重写旧数据库计数", as
   const upstream = createStatefulUpstream();
   const service = new MoneyTrackService(store, new QianjiClient({ fetch: upstream.fetch }), () => now);
   cacheWriteContext(store, account, { id: account.uid, viptype: -1, vipstart: 0, vipend: 0 }, ["tag-1"], now);
+  store.db.exec("ALTER TABLE accounts ADD COLUMN write_quota_date TEXT; ALTER TABLE accounts ADD COLUMN write_quota_used INTEGER DEFAULT 0");
   store.db.prepare("UPDATE accounts SET write_quota_date = '2026-08-12', write_quota_used = 15 WHERE id = ?").run(account.id);
   const results = await Promise.all(Array.from({length: 20}, () =>
     createOneBill(service, accountId, { bookId: "1", type: 0, money: 1, categoryId: "2" })));
@@ -2846,9 +2824,14 @@ test("账单所有者、旧关系和已报销字段锁在共享入口生效", as
     service.createRefund(accountId, { sourceBillId: noCategoryId, money: 1 }),
     (error) => error instanceof AppError && error.code === "REFUND_SOURCE_CATEGORY_MISSING",
   );
-  assert.deepEqual(await deleteOneBill(service, accountId, refundedId, true), {
-    deleted: [{ billId: refundedId, relatedBillIds: [refundChildId] }],
-  });
+  const historical = await service.getBill(accountId, refundedId);
+  assert.equal(historical.refundRelationUnavailable, true);
+  assert.equal(historical.refundBillIds, undefined);
+  await assert.rejects(deleteOneBill(service, accountId, refundedId, true),
+    (error) => error instanceof AppError && error.code === "LEGACY_REFUND_RELATION");
+  await assert.rejects(service.createRefund(accountId, { sourceBillId: refundedId, money: 1 }),
+    (error) => error instanceof AppError && error.code === "LEGACY_REFUND_RELATION");
+  assert.equal(upstream.syncPayloads.length, 1);
 });
 
 test("退款整组落库并支持修改、单独删除和显式关联删除", async (t) => {
@@ -3047,6 +3030,41 @@ test("退款远端成功但写后 pull 失败时保留响应", async (t) => {
   );
   assert.equal(store.countBills(account.id), 2);
 });
+
+for (const operation of ["create", "delete"] as const) {
+  test("旧退款标记出现在写后读回时报告未确认，不伪装成写前拒绝 " + operation, async (t) => {
+    const { store, accountId, account } = setup();
+    t.after(() => store.close());
+    const now = Date.UTC(2026, 7, 12, 4);
+    const sourceId = "1770000000000250021";
+    const childId = "1770000000000250022";
+    const upstream = createBusinessUpstream();
+    const source = bill(sourceId, "写后关联变更");
+    upstream.seed(operation === "create" ? source : { ...source, extra: { rfds: { [childId]: 2 } } });
+    if (operation === "delete") upstream.seed({ ...bill(childId, "退款"), type: 20, extra: { refundsid: sourceId } });
+    cacheBusinessContext(store, account, now, false);
+    const writeRoute = operation === "create" ? "/bill/refund2" : "/bill/syncall";
+    let sent = 0;
+    const fetch: QianjiFetch = async (input, init) => {
+      const response = await upstream.fetch(input, init);
+      if (new URL(String(input)).pathname === writeRoute) {
+        sent++;
+        upstream.seed({ ...source, extra: { refundid: childId, refundv: 2 } });
+      }
+      return response;
+    };
+    const service = new MoneyTrackService(store, new QianjiClient({ fetch }), () => now);
+
+    await assert.rejects(
+      operation === "create" ? service.createRefund(accountId, { sourceBillId: sourceId, money: 2 })
+        : service.deleteRefund(accountId, childId),
+      (error) => error instanceof AppError && error.code === "WRITE_CONFIRMATION_FAILED" &&
+        error.message.includes("旧版退款标记"),
+    );
+    assert.equal(sent, 1);
+    assert.equal((await service.getBill(accountId, sourceId)).refundRelationUnavailable, true);
+  });
+}
 
 test("批量报销保存全部账单、失效资产缓存并用源账单取消", async (t) => {
   const { store, accountId, account } = setup();
@@ -3247,6 +3265,13 @@ test("资产关联恢复保留源账单报销关系和图片，预览不写入�
   assert.equal(upstream.syncPayloads.length, 1);
   await assert.rejects(service.recoverAssetBills(accountId, { ...input, newAssetId: "6" }), /币种/);
   await assert.rejects(service.recoverAssetBills(accountId, { ...input, oldAssetId: "4" }), /旧资产仍存在/);
+
+  const historicalId = "1770000000000800100";
+  upstream.seed({ ...bill(historicalId, "历史退款"), assetid: "99",
+    extra: { refundid: "1770000000000800101", refundv: 1 } });
+  await assert.rejects(service.recoverAssetBills(accountId, { ...input, billIds: [historicalId], dryRun: false }),
+    (error) => error instanceof AppError && error.code === "LEGACY_REFUND_RELATION");
+  assert.equal(upstream.syncPayloads.length, 1);
 });
 
 test("只读备份以新编号恢复附件，拒绝越界、错账号、重复候选和编号冲突", async (t) => {

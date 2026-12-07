@@ -73,7 +73,10 @@ async function connect<T>(operation: (call: Call, names: ReadonlySet<string>) =>
   if (url.username || url.password || url.search || url.hash) throw new Error("Do not put credentials or tickets in MCP URL");
   url.pathname = url.pathname.replace(/\/$/, "");
   if (!url.pathname.endsWith("/mcp")) url.pathname += "/mcp";
-  const client = new Client({ name: "qianji-reconcile", version: "1.0.0" });
+  const client = new Client(
+    { name: "qianji-reconcile", version: "1.0.0" },
+    { versionNegotiation: { mode: { pin: "2026-07-28" } } },
+  );
   try {
     await client.connect(new StreamableHTTPClientTransport(url, { authProvider: { token: async () => token } }));
     const names = new Set((await client.listTools()).tools.map(t => t.name));
@@ -157,6 +160,7 @@ const receiptExpectedBills = z.array(z.strictObject({
 })).max(100);
 
 export async function applyWritePlan(plan: WritePlan, journal: string, call: Call, hasStatusTool: boolean) {
+  if (!hasStatusTool) throw new Error("Upgrade the MCP service before applying a write plan: get_operation_status is required");
   await checkWriteScope({ ...plan, operations: [] }, call);
   const reviewedPlanHash = fingerprint(plan);
   const generatedRequestId = (operation: WritePlan["operations"][number]) =>
@@ -167,39 +171,37 @@ export async function applyWritePlan(plan: WritePlan, journal: string, call: Cal
     return receipt;
   };
   let receipts: ServerReceipts | undefined;
-  if (hasStatusTool) {
-    try {
-      await status(generatedRequestId(plan.operations[0]!));
-      const reviewed = new Map(plan.expectedBills.map(row => [row.billId, row.hash]));
-      const prepared = new Map(plan.operations.map(operation => {
-        const { requestId: suppliedId, expectedBills: supplied, ...args } = operation.arguments;
-        const { ids } = references(args);
-        const requestId = suppliedId === undefined ? generatedRequestId(operation) : receiptRequestId.parse(suppliedId);
-        const expectedBills = supplied === undefined
-          ? plan.expectedBills.filter(row => ids.has(row.billId)) : receiptExpectedBills.parse(supplied);
-        const expected = new Map(expectedBills.map(row => [row.billId, row.hash]));
-        if (expected.size !== expectedBills.length || expectedBills.some(row => reviewed.get(row.billId) !== row.hash) ||
-            [...ids].some(id => !expected.has(id))) {
-          throw new Error("Operation fingerprints must match the reviewed plan and cover all referenced bills");
-        }
-        return [operation.id, { requestId, arguments: { ...args, requestId, expectedBills } }] as const;
-      }));
-      if (new Set([...prepared.values()].map(request => request.requestId)).size !== prepared.size) {
-        throw new Error("Each operation must have a distinct server request ID");
+  try {
+    await status(generatedRequestId(plan.operations[0]!));
+    const reviewed = new Map(plan.expectedBills.map(row => [row.billId, row.hash]));
+    const prepared = new Map(plan.operations.map(operation => {
+      const { requestId: suppliedId, expectedBills: supplied, ...args } = operation.arguments;
+      const { ids } = references(args);
+      const requestId = suppliedId === undefined ? generatedRequestId(operation) : receiptRequestId.parse(suppliedId);
+      const expectedBills = supplied === undefined
+        ? plan.expectedBills.filter(row => ids.has(row.billId)) : receiptExpectedBills.parse(supplied);
+      const expected = new Map(expectedBills.map(row => [row.billId, row.hash]));
+      if (expected.size !== expectedBills.length || expectedBills.some(row => reviewed.get(row.billId) !== row.hash) ||
+          [...ids].some(id => !expected.has(id))) {
+        throw new Error("Operation fingerprints must match the reviewed plan and cover all referenced bills");
       }
-      receipts = {
-        prepare: operation => prepared.get(operation.id)!,
-        confirmedResult: async (requestId, operation) => {
-          // An externally chosen ID can also belong to a different payload of the same tool.
-          if (requestId !== generatedRequestId(operation)) return undefined;
-          const receipt = await status(requestId);
-          return receipt.state === "confirmed" && receipt.tool === operation.tool && !receipt.result?.isError
-            ? receipt.result?.structuredContent : undefined;
-        },
-      };
-    } catch (error) {
-      if (!(error instanceof OperationFailure) || operationErrorCode(error.detail) !== "OPERATIONS_NOT_CONFIGURED") throw error;
+      return [operation.id, { requestId, arguments: { ...args, requestId, expectedBills } }] as const;
+    }));
+    if (new Set([...prepared.values()].map(request => request.requestId)).size !== prepared.size) {
+      throw new Error("Each operation must have a distinct server request ID");
     }
+    receipts = {
+      prepare: operation => prepared.get(operation.id)!,
+      confirmedResult: async (requestId, operation) => {
+        // An externally chosen ID can also belong to a different payload of the same tool.
+        if (requestId !== generatedRequestId(operation)) return undefined;
+        const receipt = await status(requestId);
+        return receipt.state === "confirmed" && receipt.tool === operation.tool && !receipt.result?.isError
+          ? receipt.result?.structuredContent : undefined;
+      },
+    };
+  } catch (error) {
+    if (!(error instanceof OperationFailure) || operationErrorCode(error.detail) !== "OPERATIONS_NOT_CONFIGURED") throw error;
   }
   return executeJournal(plan, journal, call, remaining => checkRemainingWrites(remaining, call), receipts);
 }
