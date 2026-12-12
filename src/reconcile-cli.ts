@@ -23,19 +23,19 @@ const snapshotSchema = z.object({
 }).passthrough();
 type Call = (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
 const help = `Local reconciliation (read-only unless apply --apply):
-  import INPUT.csv|INPUT.xlsx --output PRIVATE.json [--python PYTHON]
+  import INPUT.csv|INPUT.xlsx|INPUT.zip --output PRIVATE.json [--python PYTHON] [--password-env ENV]
   snapshot --book ID --from YYYY-MM-DD --through YYYY-MM-DD --output PRIVATE.json
   match --input PRIVATE.json [--input OTHER.json] --snapshot PRIVATE.json --rules PRIVATE.json --output PRIVATE.json
   details --ids ID,ID --output PRIVATE.json [--fresh]
   apply --plan PRIVATE.json --journal PRIVATE.json [--apply]
 
 Connection: QIANJI_MCP_URL (or QIANJI_MCP_PUBLIC_URL), QIANJI_MCP_PAT.
-Import: Python 3 standard library, BILL_PYTHON or --python selects executable.
+Import: Python 3 standard library, BILL_PYTHON or --python selects executable; encrypted .zip reads BILL_ZIP_PASSWORD or --password-env.
 All outputs must be outside Git. apply without --apply only validates the plan.
 No alias learning or automatic write-plan generation. Review refunds, combined payments and all candidates.`;
 
 function options(args: string[]) {
-  const allowed = new Set(["output", "python", "book", "from", "through", "input", "snapshot", "rules", "ids", "fresh", "plan", "journal", "apply"]);
+  const allowed = new Set(["output", "python", "password-env", "book", "from", "through", "input", "snapshot", "rules", "ids", "fresh", "plan", "journal", "apply"]);
   const result = new Map<string, string[]>();
   const positional: string[] = [];
   for (let i = 0; i < args.length; i++) {
@@ -215,10 +215,23 @@ export async function main(args: string[]) {
     const output = await privatePath(opts.require("output"));
     const python = opts.values.get("python")?.[0] ?? process.env.BILL_PYTHON ?? Bun.which("python3") ?? "python";
     const helper = fileURLToPath(new URL("../scripts/read-bill.py", import.meta.url));
-    const processResult = Bun.spawnSync([python, helper, resolve(opts.positional[0]!)], {
+    const helperArgs = [helper, resolve(opts.positional[0]!)];
+    const passwordEnv = opts.values.get("password-env")?.[0];
+    if (passwordEnv !== undefined) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(passwordEnv)) {
+        throw new Error("Invalid environment variable name for --password-env");
+      }
+      if (!process.env[passwordEnv]) {
+        throw new Error("Zip password environment variable is not set");
+      }
+      helperArgs.push("--password-env", passwordEnv);
+    }
+    const processResult = Bun.spawnSync([python, ...helperArgs], {
       stdout: "pipe", stderr: "pipe", env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" },
     });
-    if (processResult.exitCode !== 0) throw new Error("Export parsing failed; verify Python 3, encoding and payment header");
+    if (processResult.exitCode !== 0) {
+      throw new Error("Export parsing failed; verify Python 3, encoding, zip password and payment header");
+    }
     const imported = importSchema.parse(JSON.parse(processResult.stdout.toString("utf8")));
     await writePrivateJson(output, imported);
     console.log(JSON.stringify({ source: imported.source, records: imported.records.length }));

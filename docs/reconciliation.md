@@ -2,7 +2,7 @@
 
 仓库提供 `bun run reconcile`，把导入、查询、候选匹配与写入回执串成可复用流程。默认只读；候选不会自动变成账单。
 
-在本机源码目录完整安装项目依赖（含客户端 SDK）和 Python 3。Docker 镜像运行服务端，CLI 单独在本机运行。CSV、XLSX 通过 Python 标准库解析，不上传原始文件。PDF 和 OCR 不在此客户端范围内。
+在本机源码目录完整安装项目依赖（含客户端 SDK）和 Python 3。Docker 镜像运行服务端，CLI 单独在本机运行。CSV、XLSX 及 ZIP（含支付宝官方加密 ZIP）均通过 Python 标准库在内存中解析，不上传原始文件，也不落盘明文 CSV。PDF 和 OCR 不在此客户端范围内。
 
 ## 私人目录与连接
 
@@ -24,10 +24,14 @@ New-Item -ItemType Directory -Path $privateDir -Force | Out-Null
 ```powershell
 bun run reconcile import '<微信导出文件.xlsx>' --output "$privateDir/wechat.json"
 bun run reconcile import '<支付宝导出文件.csv>' --output "$privateDir/alipay.json"
+# 支付宝加密 ZIP：解压码通过环境变量传入，禁止直接写在命令行参数中
+$env:BILL_ZIP_PASSWORD = '<当次解压码>'
+bun run reconcile import '<支付宝导出文件.zip>' --output "$privateDir/alipay.json"
+Remove-Item Env:BILL_ZIP_PASSWORD
 bun run reconcile snapshot --book '<当次确认的账本ID>' --from 2024-01-01 --through 2024-12-31 --output "$privateDir/snapshot.json"
 ```
 
-以上日期为虚构示例，使用时填写本轮范围。导入自动识别说明行、表头、UTF-8／GB18030、CSV 引号换行与 XLSX 共享字符串。金额转为整数分，订单号保留字符串；无表头、多张候选表、重复交易或非法金额会报错。CSV 的 `sourceRow` 是逻辑记录序号，XLSX 是工作表行号。
+以上日期为虚构示例，使用时填写本轮范围。导入自动识别说明行、表头、UTF-8／GB18030、CSV 引号换行与 XLSX 共享字符串；`.zip` 支持自动定位包内唯一 `.csv`／`.xlsx`（自动忽略 `__MACOSX` 等元数据文件），加密包按 `BILL_ZIP_PASSWORD` 或 `--password-env <变量名>`（直接调用 `scripts/read-bill.py` 还支持 `--password-stdin`）在内存中解密解析，避免临时明文文件落盘。金额转为整数分，订单号保留字符串；无表头、多张候选表、重复交易或非法金额会报错。CSV 的 `sourceRow` 是逻辑记录序号，XLSX 是工作表行号。
 
 `snapshot` 按 Asia/Shanghai 解释输入日期，先刷新再读取全部分页，并保存当前账号、资产、分类、标签与读取时间。`match` 只分析快照范围，并报告源文件中范围外的记录数。
 

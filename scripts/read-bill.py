@@ -5,20 +5,21 @@ import decimal
 import hashlib
 import io
 import json
+import os
 import posixpath
 import re
 import sys
 import zipfile
 import xml.etree.ElementTree as ET
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 MAX_BYTES = 64 * 1024 * 1024
 NS = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 
 
-def _read_zip_bounded(archive, name, state):
+def _read_zip_bounded(archive, name, state, pwd=None):
     chunks = []
-    with archive.open(name) as stream:
+    with archive.open(name, pwd=pwd) as stream:
         while True:
             chunk = stream.read(65536)
             if not chunk:
@@ -36,8 +37,16 @@ def _shared_string_text(item):
     return direct + runs
 
 
-def xlsx_tables(path):
-    with zipfile.ZipFile(path) as archive:
+def _csv_rows(raw):
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("gb18030")
+    return list(enumerate(csv.reader(io.StringIO(text, newline="")), 1))
+
+
+def xlsx_tables(source):
+    with zipfile.ZipFile(source) as archive:
         if sum(x.file_size for x in archive.infolist()) > MAX_BYTES:
             raise ValueError("Workbook expanded size exceeds limit")
         budget = {"bytes": 0}
@@ -85,20 +94,52 @@ def xlsx_tables(path):
             yield rows
 
 
-def tables(path):
+def _is_bill_zip_member(info):
+    if info.is_dir():
+        return False
+    normalized = PurePosixPath(info.filename.replace("\\", "/"))
+    if any(part == "__MACOSX" or part.startswith("._") for part in normalized.parts):
+        return False
+    return normalized.suffix.lower() in (".csv", ".xlsx")
+
+
+def zip_tables(path, password=None):
+    with zipfile.ZipFile(path) as archive:
+        members = [info for info in archive.infolist() if _is_bill_zip_member(info)]
+        if len(members) != 1:
+            raise ValueError("Expected exactly one .csv or .xlsx entry in zip")
+        member = members[0]
+        if member.file_size > MAX_BYTES:
+            raise ValueError("Zip entry expanded size exceeds limit")
+        is_encrypted = bool(member.flag_bits & 0x1)
+        pwd_bytes = None
+        if is_encrypted:
+            if password is None or password == "" or password == b"":
+                raise ValueError("Encrypted zip requires a password")
+            pwd_bytes = password if isinstance(password, bytes) else str(password).encode("utf-8")
+        try:
+            raw = _read_zip_bounded(archive, member, {"bytes": 0}, pwd=pwd_bytes)
+        except (RuntimeError, zipfile.BadZipFile) as error:
+            raise ValueError("Unable to decrypt zip entry") from error
+    suffix = PurePosixPath(member.filename.replace("\\", "/")).suffix.lower()
+    if suffix == ".csv":
+        yield _csv_rows(raw)
+    else:
+        yield from xlsx_tables(io.BytesIO(raw))
+
+
+def tables(path, password=None):
     if path.stat().st_size > MAX_BYTES:
         raise ValueError("Input file exceeds limit")
-    if path.suffix.lower() == ".xlsx":
+    suffix = path.suffix.lower()
+    if suffix == ".xlsx":
         yield from xlsx_tables(path)
-    elif path.suffix.lower() == ".csv":
-        raw = path.read_bytes()
-        try:
-            text = raw.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            text = raw.decode("gb18030")
-        yield list(enumerate(csv.reader(io.StringIO(text, newline="")), 1))
+    elif suffix == ".csv":
+        yield _csv_rows(path.read_bytes())
+    elif suffix == ".zip":
+        yield from zip_tables(path, password=password)
     else:
-        raise ValueError("Only .xlsx and .csv exports are supported")
+        raise ValueError("Only .xlsx, .csv and .zip exports are supported")
 
 
 def clean(value):
@@ -131,9 +172,9 @@ def _parse_amount_minor(amount_text, row_number):
     return int(nearest)
 
 
-def parse(path):
+def parse(path, password=None):
     candidates = []
-    for rows in tables(path):
+    for rows in tables(path, password=password):
         for i, (row_number, values) in enumerate(rows):
             header = [clean(x) for x in values]
             if "交易时间" in header and "交易对方" in header and "收/支" in header:
@@ -183,12 +224,54 @@ def parse(path):
     return {"version": 1, "source": source, "records": result}
 
 
+def _parse_cli_args(argv):
+    positional = []
+    password_env = None
+    password_stdin = False
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token == "--password-env":
+            if password_env is not None or i + 1 >= len(argv):
+                raise ValueError("Invalid --password-env option")
+            password_env = argv[i + 1]
+            i += 2
+        elif token == "--password-stdin":
+            if password_stdin:
+                raise ValueError("Duplicate --password-stdin option")
+            password_stdin = True
+            i += 1
+        elif token.startswith("--"):
+            raise ValueError("Unknown option")
+        else:
+            positional.append(token)
+            i += 1
+    if len(positional) != 1:
+        raise ValueError("Provide exactly one export file")
+    if password_env is not None and password_stdin:
+        raise ValueError("Choose either --password-env or --password-stdin")
+    if password_env is not None:
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", password_env):
+            raise ValueError("Invalid environment variable name")
+        password = os.environ.get(password_env)
+        if not password:
+            raise ValueError("Password environment variable is not set")
+    elif password_stdin:
+        password = sys.stdin.read().rstrip("\r\n")
+        if not password:
+            raise ValueError("Password stdin is empty")
+    else:
+        password = os.environ.get("BILL_ZIP_PASSWORD") or None
+    return Path(positional[0]), password
+
+
 if __name__ == "__main__":
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     try:
-        print(json.dumps(parse(Path(sys.argv[1])), ensure_ascii=False))
+        file_path, zip_password = _parse_cli_args(sys.argv[1:])
+        print(json.dumps(parse(file_path, password=zip_password), ensure_ascii=False))
     except Exception as error:
-        # Avoid printing source contents, file paths or transaction identifiers.
+        # Avoid printing source contents, passwords, file paths or transaction identifiers.
         print(type(error).__name__ + ": unable to parse payment export", file=sys.stderr)
         sys.exit(1)

@@ -252,3 +252,31 @@ test("CLI match follows snapshot range and writes private candidates without cha
   assert.equal(report.rows[0].status, "candidate");
   assert.deepEqual(JSON.parse(await readFile(join(dir, "import.json"), "utf8")), imports);
 });
+
+test("CLI import supports .zip exports and validates --password-env", async t => {
+  const dir = await directory(t);
+  const zipPath = join(dir, "alipay.zip");
+  const outPath = join(dir, "imported.json");
+  const csvBody = "导出说明\n交易时间,交易分类,交易对方,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号\n2024-01-02 08:00:00,其他,Fixture公司,测试商品,支出,3.21,Fixture银行卡,交易成功,zip-order-1\n";
+  const python = process.env.BILL_PYTHON ?? Bun.which("python3") ?? "python";
+  const makeZip = Bun.spawnSync([
+    python, "-c",
+    "import sys, zipfile; z=zipfile.ZipFile(sys.argv[1],'w'); z.writestr('alipay_record.csv', sys.argv[2].encode('gb18030')); z.close()",
+    zipPath, csvBody,
+  ]);
+  assert.equal(makeZip.exitCode, 0);
+  await main(["import", zipPath, "--output", outPath]);
+  const parsed = JSON.parse(await readFile(outPath, "utf8"));
+  assert.equal(parsed.source, "alipay");
+  assert.equal(parsed.records.length, 1);
+  assert.equal(parsed.records[0].amountMinor, 321);
+  await assert.rejects(
+    main(["import", zipPath, "--output", join(dir, "out2.json"), "--password-env", "1INVALID"]),
+    /Invalid environment variable name/,
+  );
+  delete process.env.TEST_MISSING_ZIP_PWD;
+  await assert.rejects(
+    main(["import", zipPath, "--output", join(dir, "out3.json"), "--password-env", "TEST_MISSING_ZIP_PWD"]),
+    /not set/,
+  );
+});
