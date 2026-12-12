@@ -9,3 +9,4 @@
 - 凭据、数据库、账单、附件、真实响应和运行日志不进入 Git 或公开 PR；本仓库为公开仓库。
 - 保护现有本地修改和运行数据；源码维护授权不包含真实记账、删除账单、部署或重启服务。
 - 只运行与改动相称的验证，区分离线测试和真实业务运行；未经明确要求，不合并或发布。
+- 项目级研发技能位于 `.agents/skills/`（修 Bug 用 [systematic-bugfix](.agents/skills/systematic-bugfix/SKILL.md)，验证与提 PR 用 [pr-verify-and-ship](.agents/skills/pr-verify-and-ship/SKILL.md)，大文件拆分用 [safe-refactor](.agents/skills/safe-refactor/SKILL.md)）；提交 PR 遵循 [PR 模板](.github/pull_request_template.md)。

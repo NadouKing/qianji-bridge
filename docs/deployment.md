@@ -104,7 +104,7 @@ MCP 客户端须支持 2026-07-28 版本、Streamable HTTP 和自定义 `Authori
 | `QIANJI_MCP_PORT` | 否 | `3000` | HTTP 监听端口 |
 | `QIANJI_MCP_DATABASE_PATH` | 否 | `data/qianji.db` | SQLite 文件路径，Docker 镜像默认为 `/data/qianji.db` |
 | `QIANJI_MCP_DATABASE_URL` | 否 | 无 | PostgreSQL 或 MySQL 连接 URL，设置后不使用 SQLite |
-| `QIANJI_MCP_API_SERVER` | 否 | `https://api.qianjiapp.com` | 钱迹 API 基础地址，只能包含 HTTP(S) 协议和主机 |
+| `QIANJI_MCP_API_SERVER` | 否 | `https://api.qianjiapp.com` | 钱迹 API 基础地址，只能包含 HTTP(S) 协议、主机和可选端口 |
 | `QIANJI_MCP_RECOVERY_ROOT` | 否 | 关闭 | 显式启用本机恢复功能的私人备份根目录，备份 SQLite 仅只读访问，不放入源码或公开目录 |
 | `QIANJI_MCP_OPERATIONS_ROOT` | 否 | 关闭 | 持久写入回执的私人绝对目录。Docker 需挂载持久卷并让容器用户可写 |
 | `QIANJI_MCP_DEBUG_LOG_PATH` | 否 | 关闭 | 钱迹上游请求日志的 JSONL 文件路径，可能包含未脱敏的个人资料和账单，仅限短时排查，详见[调试日志说明](security.md#调试日志注意事项) |
