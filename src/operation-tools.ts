@@ -14,7 +14,12 @@ const expectedBills = z.array(z.strictObject({
 })).max(100).describe("已审核的原账单指纹，修改及关联源账单必须覆盖");
 
 /** Extend actual tool schemas; no alternate unvalidated upstream write path. */
-export function installOperationTools(server: McpServer, service: MoneyTrackService, accountId: () => Promise<number>) {
+export function installOperationTools(
+  server: McpServer,
+  service: MoneyTrackService,
+  accountId: () => Promise<number>,
+  handleError: (error: unknown, ctx: ServerContext) => Promise<CallToolResult | InputRequiredResult> = async (error) => errorToolResult(error),
+) {
   const register = server.registerTool.bind(server);
   server.registerTool = ((...registration: Parameters<McpServer["registerTool"]>) => {
     const [name, config, callback] = registration;
@@ -30,7 +35,9 @@ export function installOperationTools(server: McpServer, service: MoneyTrackServ
       try {
         return await service.runOperation(await accountId(), id as string | undefined, name, args,
           expected as ExpectedBill[] | undefined, () => invoke(args, ctx));
-      } catch (error) { return errorToolResult(error); }
+      } catch (error) {
+        return handleError(error, ctx);
+      }
     });
   }) as typeof server.registerTool;
   register("get_operation_status", {
@@ -43,11 +50,11 @@ export function installOperationTools(server: McpServer, service: MoneyTrackServ
       result: z.unknown().optional().describe("原工具回执，可能包含部分成功或未核实错误"),
     }).describe("当前账号的原请求回执") }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  }, async ({ requestId: id }) => {
+  }, async ({ requestId: id }, ctx) => {
     try {
       const output = { operation: await service.operationStatus(await accountId(), id) };
       return { structuredContent: output, content: [{ type: "text", text: JSON.stringify(output) }] };
-    } catch (error) { return errorToolResult(error); }
+    } catch (error) { return handleError(error, ctx); }
   });
   register("verify_rejected_bill_operation", {
     description:"只读回查上游明确拒绝的普通账单修改，原参数及全部账单指纹相符且账单未变才记录未执行，保留失败回执，不重发写入，不能解除超时或部分成功",
@@ -58,11 +65,11 @@ export function installOperationTools(server: McpServer, service: MoneyTrackServ
     }),
     outputSchema:z.record(z.string(),z.unknown()).describe("复核后的原回执及未变化账单编号"),
     annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},
-  },async ({requestId: id,originalTool,originalArguments,expectedBills: expected})=>{
+  },async ({requestId: id,originalTool,originalArguments,expectedBills: expected}, ctx)=>{
     try {
       const output=await service.verifyRejectedBillOperation(await accountId(),id,originalTool,originalArguments,expected);
       return {structuredContent:output,content:[{type:"text",text:JSON.stringify(output)}]};
-    }catch(error){return errorToolResult(error);}
+    }catch(error){return handleError(error, ctx);}
   });
   register("verify_future_repeat_creation", {
     description:"复核创建接口已返回但回读未确认的未来周期，需原参数且唯一匹配创建时间窗内未执行设置，拒绝超时、已生成账单及模糊匹配，保留原失败回执且不重发创建",
@@ -70,9 +77,9 @@ export function installOperationTools(server: McpServer, service: MoneyTrackServ
       expectedBills,taskId:z.string().regex(POSITIVE_ID_PATTERN).max(MAX_JAVA_LONG_ID_LENGTH).describe("查询实际目录后确认的周期任务 ID")}),
     outputSchema:z.record(z.string(),z.unknown()).describe("原请求复核状态及当前未执行周期设置"),
     annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},
-  },async({requestId:id,originalArguments,expectedBills:expected,taskId})=>{
+  },async({requestId:id,originalArguments,expectedBills:expected,taskId}, ctx)=>{
     try {const output=await service.verifyFutureRepeatCreation(await accountId(),id,originalArguments,expected,taskId);return {structuredContent:output,content:[{type:"text",text:JSON.stringify(output)}]};}
-    catch(error){return errorToolResult(error);}
+    catch(error){return handleError(error, ctx);}
   });
   register("verify_debt_creation", {
     description:"复核接口已返回但回读未确认的新借贷，需原参数、唯一的起始本金账单及调用方已核对的资金余额，不重发创建，不处理超时或后续借贷操作，保留原失败回执",
@@ -80,16 +87,16 @@ export function installOperationTools(server: McpServer, service: MoneyTrackServ
       debtId:z.string().regex(POSITIVE_ID_PATTERN).max(MAX_JAVA_LONG_ID_LENGTH).describe("实际新建借贷 ID"),expectedCashBalanceAfter:z.number().finite().describe("根据写前余额及原本金核对出的写后资金余额，不能直接照抄当前余额")}),
     outputSchema:z.record(z.string(),z.unknown()).describe("原请求复核状态、借贷版本、起始账单及已核对资金余额"),
     annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},
-  },async({requestId:id,originalArguments,expectedBills:expected,debtId,expectedCashBalanceAfter})=>{
+  },async({requestId:id,originalArguments,expectedBills:expected,debtId,expectedCashBalanceAfter}, ctx)=>{
     try {const output=await service.verifyDebtCreation(await accountId(),id,originalArguments,expected,debtId,expectedCashBalanceAfter);return {structuredContent:output,content:[{type:"text",text:JSON.stringify(output)}]};}
-    catch(error){return errorToolResult(error);}
+    catch(error){return handleError(error, ctx);}
   });
   register("verify_debt_deletion", {
     description:"只读复核已返回但回读未确认的本金循环删除，须原参数、原指纹、全部账单和借贷已消失以及独立核对的资金余额，不重发删除、不改余额、不处理超时",
     inputSchema:z.strictObject({requestId,originalArguments:z.record(z.string(),z.unknown()).meta({required:[]}).describe("原 manage_debt deleteSettled 业务参数"),expectedBills,
       cashBalances:z.array(z.strictObject({assetId:z.string().regex(POSITIVE_ID_PATTERN).max(MAX_JAVA_LONG_ID_LENGTH).describe("原本金账单涉及的资金账户"),balance:z.number().finite().describe("由写前余额及已核实的删除影响独立计算的写后余额，不能直接照抄当前余额")})).min(1).max(100).describe("全部受影响资金账户的独立余额核对")}),
     outputSchema:z.record(z.string(),z.unknown()).describe("原请求 reviewed 回执及已核实删除范围和余额"),annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},
-  },async({requestId:id,originalArguments,expectedBills:expected,cashBalances})=>{
-    try{const output=await service.verifyDebtDeletion(await accountId(),id,originalArguments,expected,cashBalances);return {structuredContent:output,content:[{type:"text",text:JSON.stringify(output)}]};}catch(error){return errorToolResult(error);}
+  },async({requestId:id,originalArguments,expectedBills:expected,cashBalances}, ctx)=>{
+    try{const output=await service.verifyDebtDeletion(await accountId(),id,originalArguments,expected,cashBalances);return {structuredContent:output,content:[{type:"text",text:JSON.stringify(output)}]};}catch(error){return handleError(error, ctx);}
   });
 }

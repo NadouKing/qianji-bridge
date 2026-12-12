@@ -155,8 +155,33 @@ export async function startServer(config = loadConfig()): Promise<{
     const app = createHttpApplication(config, store, service);
     const nodeHandler = toNodeHandler(app, { onerror: (error: unknown) => console.error("HTTP adapter error:", error) });
     const server = createServer((request, response) => {
+      const pathname = (request.url ?? "/").split("?", 1)[0] ?? "/";
+      const maxBodyBytes = pathname === "/mcp" ? 12 * 1024 * 1024 : pathname === "/connect" ? 32_768 : 16_384;
+      const contentLength = Number(request.headers["content-length"]);
+      if (Number.isFinite(contentLength) && contentLength > maxBodyBytes) {
+        response.writeHead(413, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        response.end(JSON.stringify({ error: { code: "REQUEST_TOO_LARGE", message: "请求体过大" } }));
+        request.resume();
+        return;
+      }
+      let received = 0;
+      let aborted = false;
+      request.on("data", (chunk: Buffer | string) => {
+        if (aborted) return;
+        received += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength;
+        if (received > maxBodyBytes) {
+          aborted = true;
+          if (!response.headersSent) {
+            response.writeHead(413, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+            response.end(JSON.stringify({ error: { code: "REQUEST_TOO_LARGE", message: "请求体过大" } }));
+          }
+          request.destroy();
+        }
+      });
       void nodeHandler(request, response);
     });
+    server.headersTimeout = 15_000;
+    server.requestTimeout = 60_000;
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(config.port, config.host, () => resolve());
@@ -169,9 +194,9 @@ export async function startServer(config = loadConfig()): Promise<{
   }
 }
 
-/** 返回幂等关闭函数，先停止接收 HTTP 请求，再关闭 MCP 和存储。 */
+/** 返回幂等关闭函数，先停止接收 HTTP 请求，再按顺序关闭 MCP 和存储，并在异常时保证后续资源仍被释放。 */
 export function createShutdown(resources: Promise<{
-  server: { close(callback: (error?: Error) => void): unknown; keepAliveTimeout?: number };
+  server: { close(callback: (error?: Error) => void): unknown; keepAliveTimeout?: number; closeIdleConnections?: () => void };
   store: Pick<DataStore, "close">;
   app: Pick<HttpApplication, "close">;
 }>): () => Promise<void> {
@@ -180,11 +205,28 @@ export function createShutdown(resources: Promise<{
     // Bun 的 node:http close() 会等空闲 keep-alive 连接超时（约 6 秒）才回调；
     // 关闭前把间隔压到最小，让已完成响应的连接尽快断开，在途请求不受影响。
     if (typeof server.keepAliveTimeout === "number") server.keepAliveTimeout = 1;
-    await new Promise<void>((resolve, reject) => {
-      server.close((error) => error ? reject(error) : resolve());
-    });
-    await app.close();
-    await store.close();
+    let firstError: unknown;
+    try {
+      server.closeIdleConnections?.();
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => error ? reject(error) : resolve());
+      });
+    } catch (error) {
+      firstError ??= error;
+    } finally {
+      try {
+        await app.close();
+      } catch (error) {
+        firstError ??= error;
+      } finally {
+        try {
+          await store.close();
+        } catch (error) {
+          firstError ??= error;
+        }
+      }
+    }
+    if (firstError !== undefined) throw firstError;
   });
 }
 
@@ -223,12 +265,19 @@ async function readJson(request: Request): Promise<unknown> {
   if (!reader) throw new AppError("INVALID_JSON", "请求体不能为空");
   const chunks: Uint8Array[] = [];
   let length = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    length += value.byteLength;
-    if (length > 32_768) throw new AppError("REQUEST_TOO_LARGE", "请求体过大", 413);
-    chunks.push(value);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > 32_768) throw new AppError("REQUEST_TOO_LARGE", "请求体过大", 413);
+      chunks.push(value);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
   }
   try {
     return JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -277,8 +326,10 @@ async function connectPageResponse(
 function maskLoginIdentifier(login: string): string {
   const at = login.indexOf("@");
   if (at > 0) return `${login.slice(0, 1)}***${login.slice(at)}`;
-  if (/^\+?\d{7,}$/.test(login)) return `${login.slice(0, 3)}****${login.slice(-4)}`;
+  if (/^\+?\d{9,}$/.test(login)) return `${login.slice(0, 3)}****${login.slice(-4)}`;
+  if (/^\+?\d{7,8}$/.test(login)) return `${login.slice(0, 2)}****${login.slice(-2)}`;
   if (login.length <= 2) return "**";
+  if (login.length <= 4) return `${login.slice(0, 1)}***`;
   return `${login.slice(0, 2)}***${login.slice(-2)}`;
 }
 

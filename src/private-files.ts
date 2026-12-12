@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { access, lstat, mkdir, open, realpath, rename } from "node:fs/promises";
+import { access, lstat, mkdir, open, realpath, rename, unlink } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 
 /** Reject private output anywhere inside a Git checkout, including symlinked parents. */
@@ -41,7 +41,16 @@ export async function writePrivateJson(path: string, value: unknown, replace = f
   const target = await privatePath(path);
   const temporary = replace ? target + "." + randomUUID() + ".tmp" : target;
   const file = await open(temporary, "wx", 0o600);
-  try { await file.writeFile(JSON.stringify(value, null, 2) + "\n"); await file.sync(); }
-  finally { await file.close(); }
-  if (replace) await rename(temporary, target);
+  try {
+    try {
+      await file.writeFile(JSON.stringify(value, null, 2) + "\n");
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    if (replace) await rename(temporary, target);
+  } catch (error) {
+    if (replace) await unlink(temporary).catch(() => {});
+    throw error;
+  }
 }

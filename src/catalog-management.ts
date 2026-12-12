@@ -119,14 +119,24 @@ export async function manageCatalog(client: QianjiClient, store: DataStore, acco
         if (shareId != null && !["", "0", "-1"].includes(String(shareId))) throw new AppError("CATALOG_OBJECT_IN_USE", "资产仍有关联共享额度");
         const assets = await client.listAssets(account, true);
         // Reject references inside native credit/loan/extra metadata as well as bills and schedules.
-        const references = (value: unknown): boolean => {
+        const isIdKey = (key: string): boolean => /(?:^id$|id$|ids$)/i.test(key);
+        const references = (value: unknown, key?: string): boolean => {
           if (value === null || value === undefined) return false;
-          if (typeof value === "object") return Object.values(value).some(references);
-          return String(value) === id;
+          if (Array.isArray(value)) return value.some((item) => references(item, key));
+          if (typeof value === "object") {
+            return Object.entries(value as Record<string, unknown>).some(([k, v]) => references(v, k));
+          }
+          return key !== undefined && isIdKey(key) && String(value) === id;
         };
-        const debts: Record<string,unknown>[] = [];
-        for (const direction of [51,52] as const) for (const status of [0,1] as const) debts.push(...await client.listDebtAccounts(account,direction,status));
-        if ([...assets.filter(row=>String(row.id)!==id),...debts].some(row=>[row.credit,row.loan,row.extra].some(references))) throw new AppError("CATALOG_OBJECT_IN_USE", "资产仍被借贷或共享额度关系引用");
+        const debts: Record<string, unknown>[] = [];
+        for (const direction of [51, 52] as const) {
+          for (const status of [0, 1] as const) {
+            debts.push(...await client.listDebtAccounts(account, direction, status));
+          }
+        }
+        if ([...assets.filter((row) => String(row.id) !== id), ...debts].some((row) => [row.credit, row.loan, row.extra].some((meta) => references(meta)))) {
+          throw new AppError("CATALOG_OBJECT_IN_USE", "资产仍被借贷或共享额度关系引用");
+        }
         await client.checkAssetDeletion(account,id!);
         await client.deleteUnusedWallet(account,id!);
       } else await client.deleteEmptyBook(account, id!);

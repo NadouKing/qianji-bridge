@@ -78,7 +78,12 @@ const supportedAttachmentMimes = [...attachmentMimeTypes.values()];
 
 /** Read a mapped bill attachment without sending any account or MCP credentials. */
 export async function readBillImage(fetch: QianjiFetch, imageUrl: string) {
-  const url = new URL(imageUrl);
+  let url: URL;
+  try {
+    url = new URL(imageUrl);
+  } catch {
+    throw new AppError("INVALID_BILL_IMAGE_URL", "账单图片地址格式无效");
+  }
   if (url.origin !== "https://billimg.qianjiapp.com" || url.username || url.password || url.search || url.hash) {
     throw new AppError("INVALID_BILL_IMAGE_URL", "账单图片地址不属于钱迹图片服务");
   }
@@ -99,7 +104,13 @@ export async function readBillImage(fetch: QianjiFetch, imageUrl: string) {
     throw new AppError("IMAGE_HTTP_ERROR", "钱迹图片服务未返回可用的图片", 502);
   }
 
-  const bytes = await boundedBody(response, MAX_IMAGE_BYTES);
+  let bytes: Buffer;
+  try {
+    bytes = await boundedBody(response, MAX_IMAGE_BYTES);
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    throw new AppError("IMAGE_HTTP_ERROR", "读取钱迹图片服务响应失败", 502);
+  }
   try {
     const input = sharp(bytes, { limitInputPixels: MAX_IMAGE_PIXELS, failOn: "warning" });
     const { format, pages = 1 } = await input.metadata();
@@ -115,25 +126,42 @@ export async function uploadImage(fetch: QianjiFetch, uid: string, bytes: Buffer
   const original = await imageIdentity(bytes);
   const imageKey = sha256(Buffer.from(uid + ":" + original.sha256)).slice(0, 32);
   const form = new FormData();
-  form.set("token", token); form.set("key", imageKey);
+  form.set("token", token);
+  form.set("key", imageKey);
   form.set("file", new Blob([new Uint8Array(bytes)], { type: original.mime }), "image");
-  let receipt: Record<string, unknown>;
+  let receipt: unknown;
   const host = imageUploadHost(token);
   try {
     noteRemoteWrite();
     const response = await fetch(host, { method: "POST", body: form, redirect: "error", signal: AbortSignal.timeout(30_000) });
     receipt = JSON.parse((await boundedBody(response, 100_000)).toString("utf8"));
-  } catch { throw new AppError("IMAGE_UPLOAD_UNCERTAIN", "上传结果未确认，请查询原请求，不重发上传"); }
-  if (receipt.key !== imageKey || receipt.hash !== imageEtag(bytes)) throw new AppError("IMAGE_UPLOAD_UNCERTAIN", "存储回执与图片内容不符，不重发上传");
-  let fileVerified = false, pixelsVerified = false;
+  } catch {
+    throw new AppError("IMAGE_UPLOAD_UNCERTAIN", "上传结果未确认，请查询原请求，不重发上传");
+  }
+  if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) {
+    throw new AppError("IMAGE_UPLOAD_UNCERTAIN", "存储回执格式无效，不重发上传");
+  }
+  const receiptRecord = receipt as Record<string, unknown>;
+  if (receiptRecord.key !== imageKey || receiptRecord.hash !== imageEtag(bytes)) {
+    throw new AppError("IMAGE_UPLOAD_UNCERTAIN", "存储回执与图片内容不符，不重发上传");
+  }
+  let fileVerified = false;
+  let pixelsVerified = false;
   try {
     const response = await fetch(`https://billimg.qianjiapp.com/${imageKey}!huge`, {
-      headers: { accept: "image/png,image/jpeg" }, redirect: "error", signal: AbortSignal.timeout(30_000),
+      headers: { accept: "image/png,image/jpeg" },
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
     });
-    if (!/^image\/(?:png|jpeg)(?:;|$)/i.test(response.headers.get("content-type") ?? "")) throw new Error();
+    if (!/^image\/(?:png|jpeg)(?:;|$)/i.test(response.headers.get("content-type") ?? "")) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error();
+    }
     const downloaded = await imageIdentity(await boundedBody(response, MAX_IMAGE_BYTES));
     fileVerified = downloaded.sha256 === original.sha256;
-    pixelsVerified = downloaded.width === original.width && downloaded.height === original.height && downloaded.pixels === original.pixels;
+    pixelsVerified = downloaded.width === original.width
+      && downloaded.height === original.height
+      && downloaded.pixels === original.pixels;
   } catch { /* Storage proof and CDN content proof are intentionally separate. */ }
   return { imageKey, sha256: original.sha256, storageVerified: true, fileVerified, pixelsVerified };
 }

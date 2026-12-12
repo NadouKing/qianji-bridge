@@ -109,6 +109,66 @@ class ReaderTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     reader.parse(self.csv_file(folder, amount=value))
 
+    def test_xlsx_phonetic_ruby_empty_shared_string_optional_r_float_and_short_date(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "excel-edge.xlsx"
+            shared = (
+                '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                "<si><t>交易时间</t></si>"
+                "<si><t>交易对方</t><rPh sb=\"0\" eb=\"2\"><t>jiaoyi</t></rPh></si>"
+                "<si><t>收/支</t></si>"
+                "<si><t>金额(元)</t></si>"
+                "<si><t>交易单号</t></si>"
+                "<si><t>支付方式</t></si>"
+                "<si><t>当前状态</t></si>"
+                "<si><t>商品</t></si>"
+                "<si><t>2024/1/2 8:00:00</t></si>"
+                "<si><r><t>测试</t></r><r><t>商户</t></r><rPh sb=\"0\" eb=\"2\"><t>ceshi</t></rPh></si>"
+                "<si><t>支出</t></si>"
+                "<si><t>order-edge-1</t></si>"
+                "<si><t>银行卡</t></si>"
+                "<si><t>支付成功</t></si>"
+                "</sst>"
+            )
+            # Row 1: header (with optional r omitted on row & cells)
+            # Row 2: data with empty t="s" cell (no <v>), IEEE-754 float 19.989999999999998, single-digit date
+            sheet = (
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                "<row>"
+                + "".join(f'<c t="s"><v>{i}</v></c>' for i in range(8))
+                + "</row>"
+                "<row>"
+                '<c t="s"><v>8</v></c>'
+                '<c t="s"><v>9</v></c>'
+                '<c t="s"><v>10</v></c>'
+                "<c><v>19.989999999999998</v></c>"
+                '<c t="s"><v>11</v></c>'
+                '<c t="s"><v>12</v></c>'
+                '<c t="s"><v>13</v></c>'
+                '<c t="s"/>'
+                "</row>"
+                "</sheetData></worksheet>"
+            )
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Edge" r:id="rId1"/></sheets></workbook>')
+                archive.writestr("xl/_rels/workbook.xml.rels", '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
+                archive.writestr("xl/sharedStrings.xml", shared)
+                archive.writestr("xl/worksheets/sheet1.xml", sheet)
+            row = reader.parse(path)["records"][0]
+            self.assertEqual(row["merchant"], "测试商户")
+            self.assertEqual(row["amountMinor"], 1999)
+            self.assertEqual(row["time"], 1704153600)
+            self.assertEqual(row["item"], "")
+
+    def test_csv_quoted_crlf_normalized_for_stable_identity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            p1 = Path(folder) / "lf.csv"
+            p2 = Path(folder) / "crlf.csv"
+            header = "交易时间,交易分类,交易对方,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号\n"
+            p1.write_bytes((header + '2024-01-02 08:00:00,其他,商户,"a\nb",支出,3.21,银行卡,交易成功,\n').encode("utf-8-sig"))
+            p2.write_bytes((header + '2024-01-02 08:00:00,其他,商户,"a\r\nb",支出,3.21,银行卡,交易成功,\r\n').encode("utf-8-sig"))
+            self.assertEqual(reader.parse(p1)["records"][0]["id"], reader.parse(p2)["records"][0]["id"])
+
 
 if __name__ == "__main__":
     unittest.main()

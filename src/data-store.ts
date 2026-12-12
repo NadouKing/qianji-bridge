@@ -249,12 +249,15 @@ export class Store implements DataStore {
 
   /** 物理删除普通 PAT，并清理已无任何 PAT 引用的账号。 */
   deletePat(id: number): { localDataDeleted: boolean } | undefined {
-    const row = this.db.prepare("SELECT account_id FROM pats WHERE id = ? AND role = 'user'").get(id) as SqlRow | undefined;
-    if (!row) return undefined;
-    const accountId = row.account_id === null ? null : Number(row.account_id);
     let localDataDeleted = false;
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      const row = this.db.prepare("SELECT account_id FROM pats WHERE id = ? AND role = 'user'").get(id) as SqlRow | undefined;
+      if (!row) {
+        this.db.exec("COMMIT");
+        return undefined;
+      }
+      const accountId = row.account_id === null ? null : Number(row.account_id);
       this.db.prepare("DELETE FROM pats WHERE id = ? AND role = 'user'").run(id);
       if (accountId !== null && !this.db.prepare("SELECT 1 FROM pats WHERE account_id = ?").get(accountId)) {
         this.db.prepare("DELETE FROM accounts WHERE id = ?").run(accountId);

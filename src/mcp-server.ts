@@ -689,7 +689,12 @@ export function createMoneyTrackMcp(
     { name: "qianji-bridge", version: "0.1.0" },
     { instructions: serverInstructions.trim() },
   );
-  installOperationTools(server, service, () => userId(principal, store));
+  installOperationTools(
+    server,
+    service,
+    () => userId(principal, store),
+    (error, ctx) => toolResult(async () => { throw error; }, ctx, principal, bindingTickets),
+  );
 
   const financeName = z.string().min(1).max(40).describe("自定义名称");
   const financeRemark = z.string().max(500).describe("用途备注");
@@ -2037,8 +2042,12 @@ function registerAdminTools(
     },
     async ({ id }, ctx) => toolResult(async () => {
       requireAdmin(principal);
+      if (bindingTickets.isPatActive(id)) {
+        throw new AppError("BINDING_LINK_IN_USE", "该 PAT 正在绑定钱迹账号，请稍后再删除", 409);
+      }
       const result = await store.deletePat(id);
       if (!result) throw new AppError("PAT_NOT_FOUND", "普通用户 PAT 不存在", 404);
+      bindingTickets.revokePat(id);
       return { deleted: true as const, id, accountDataDeleted: result.localDataDeleted };
     }, ctx, principal, bindingTickets),
   );
