@@ -100,7 +100,8 @@ export class ServerStore implements DataStore {
     }
     const token = generatePatToken();
     await this.query(this.sql, "INSERT INTO pats(account_id, token, role, remark, expires_at, created_at) VALUES (?, ?, 'user', ?, ?, ?)", [accountId, token, remark, expiresAt, unixNow()]);
-    return (await this.verifyPat(token))!;
+    const row = (await this.query(this.sql, "SELECT p.*, a.uid FROM pats p LEFT JOIN accounts a ON a.id = p.account_id WHERE p.token = ?", [token]))[0];
+    return patFromRow(row!);
   }
 
   /** 验证明文 PAT，并返回其可选账号绑定。 */
@@ -122,11 +123,12 @@ export class ServerStore implements DataStore {
     return this.sql.begin(async (tx) => {
       const row = (await this.query(tx, "SELECT account_id FROM pats WHERE id = ? AND role = 'user' FOR UPDATE", [id]))[0];
       if (!row) return undefined;
-      if (row.account_id !== null) await this.query(tx, "SELECT id FROM accounts WHERE id = ? FOR UPDATE", [row.account_id]);
+      const accountId = row.account_id === null ? null : Number(row.account_id);
+      if (accountId !== null) await this.query(tx, "SELECT id FROM accounts WHERE id = ? FOR UPDATE", [accountId]);
       await this.query(tx, "DELETE FROM pats WHERE id = ? AND role = 'user'", [id]);
       let localDataDeleted = false;
-      if (row.account_id !== null && !(await this.query(tx, "SELECT 1 FROM pats WHERE account_id = ?", [row.account_id]))[0]) {
-        await this.query(tx, "DELETE FROM accounts WHERE id = ?", [row.account_id]);
+      if (accountId !== null && !(await this.query(tx, "SELECT 1 FROM pats WHERE account_id = ?", [accountId]))[0]) {
+        await this.query(tx, "DELETE FROM accounts WHERE id = ?", [accountId]);
         localDataDeleted = true;
       }
       return { localDataDeleted };
@@ -306,7 +308,7 @@ export class ServerStore implements DataStore {
     }
     if (filters.tagId !== undefined) {
       where.push(this.dialect === "postgres"
-        ? "EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(raw_json::jsonb #> '{extra,tags}', '[]'::jsonb)) AS tags(value) WHERE tags.value = ?)"
+        ? "EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(raw_json::jsonb #> '{extra,tags}') = 'array' THEN raw_json::jsonb #> '{extra,tags}' ELSE '[]'::jsonb END) AS tags(value) WHERE tags.value = ?)"
         : "EXISTS (SELECT 1 FROM JSON_TABLE(COALESCE(JSON_EXTRACT(raw_json, '$.extra.tags'), JSON_ARRAY()), '$[*]' COLUMNS(tag_id VARCHAR(255) PATH '$')) AS tags WHERE tags.tag_id COLLATE utf8mb4_bin = CAST(? AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_bin)");
       values.push(filters.tagId);
     }
@@ -346,7 +348,7 @@ export class ServerStore implements DataStore {
     const rows = await this.query(this.sql, this.dialect === "postgres"
       ? "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'accounts' AND column_name IN ('login_identifier', 'time_zone')"
       : "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'accounts' AND column_name IN ('login_identifier', 'time_zone')");
-    const names = new Set(rows.map(row => String(row.column_name)));
+    const names = new Set(rows.map((row) => String(Object.values(row)[0])));
     return names.has("login_identifier") && names.has("time_zone");
   }
 }

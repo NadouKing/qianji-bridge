@@ -127,8 +127,22 @@ export async function manageDebt(ctx: FinanceContext, command: DebtCommand) {
       if(!add) deletionDelta.set(cashId,decimalAdd(deletionDelta.get(cashId)??0,(borrow?1:-1)*n));
     }
     if([...delta.values()].some(n=>n!==0)) throw new AppError("DEBT_DELETE_UNSUPPORTED","仅支持每个资金账户本金净流动为零的已结清循环");
-    const references=(value:unknown):boolean=>value!==null && value!==undefined && (typeof value==="object"?Object.values(value).some(references):String(value)===id);
-    if((await client.listRepeatTasks(account)).some(row=>references(row.data)) || (await client.listInstallments(account)).some(row=>references(row)) || [...assets,...debts].some(row=>String(row.id)!==id && [row.loan,row.credit,row.extra].some(references))) throw new AppError("DEBT_DELETE_UNSUPPORTED","借贷仍被其他对象引用");
+    const isIdKey = (key: string): boolean => /(?:^id$|id$|ids$)/i.test(key);
+    const references = (value: unknown, key?: string): boolean => {
+      if (value === null || value === undefined) return false;
+      if (Array.isArray(value)) return value.some((item) => references(item, key));
+      if (typeof value === "object") {
+        return Object.entries(value as Record<string, unknown>).some(([k, v]) => references(v, k));
+      }
+      return key !== undefined && isIdKey(key) && String(value) === id;
+    };
+    if (
+      (await client.listRepeatTasks(account)).some((row) => references(row.data))
+      || (await client.listInstallments(account)).some((row) => references(row))
+      || [...assets, ...debts].some((row) => String(row.id) !== id && [row.loan, row.credit, row.extra].some((meta) => references(meta)))
+    ) {
+      throw new AppError("DEBT_DELETE_UNSUPPORTED", "借贷仍被其他对象引用");
+    }
     await client.deleteUnusedWallet(account,id);
     await ctx.sync();const after=await bills(ctx);
     confirmed(!(await allDebts(ctx)).some(row=>String(row.id)===id) && !(await client.listAssets(account,true)).some(row=>String(row.id)===id),"借贷删除未确认");

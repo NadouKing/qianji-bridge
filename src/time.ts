@@ -23,7 +23,9 @@ export function localDate(epochSeconds: number): string { return localTime(epoch
 export function startOfDay(epochSeconds: number): number { return localTime(epochSeconds).startOfDay().epochMilliseconds / 1000; }
 /** Calendar overflow matches existing Date.UTC semantics; startOfDay handles midnight DST. */
 export function localSecond(year: number, month: number, day: number): number {
-  const date = Temporal.PlainDate.from({year, month: 1, day: 1}).add({months: month - 1, days: day - 1});
+  const date = Temporal.PlainDate.from({ year, month: 1, day: 1 })
+    .add({ months: month - 1 })
+    .add({ days: day - 1 });
   return date.toZonedDateTime(timeZone()).epochMilliseconds / 1000;
 }
 export function nextDay(epochSeconds: number): number {

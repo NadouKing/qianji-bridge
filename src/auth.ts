@@ -6,10 +6,14 @@ import { AppError } from "./errors.ts";
 export const BINDING_TICKET_TTL_MINUTES = 10;
 const BINDING_TICKET_TTL_MS = BINDING_TICKET_TTL_MINUTES * 60 * 1000;
 const BINDING_TICKET_PATTERN = /^[a-f0-9]{64}$/;
+const MAX_TICKETS_PER_PAT = 5;
+const MAX_TOTAL_TICKETS = 1_000;
+const MAX_FAILED_ATTEMPTS_PER_TICKET = 10;
 
 interface BindingTicketRecord {
   patId: number;
   expiresAtMs: number;
+  failedAttempts: number;
 }
 
 export interface BindingTicket {
@@ -39,9 +43,22 @@ export class BindingTicketManager {
   /** 为已认证 PAT 签发十分钟有效的随机凭证，内存中只保存摘要。 */
   issue(patId: number): BindingTicket {
     this.removeExpired();
+    const samePatKeys: string[] = [];
+    for (const [digest, record] of this.records) {
+      if (record.patId === patId) samePatKeys.push(digest);
+    }
+    while (samePatKeys.length >= MAX_TICKETS_PER_PAT) {
+      const oldest = samePatKeys.shift()!;
+      this.records.delete(oldest);
+    }
+    while (this.records.size >= MAX_TOTAL_TICKETS) {
+      const oldest = this.records.keys().next().value;
+      if (oldest === undefined) break;
+      this.records.delete(oldest);
+    }
     const token = randomBytes(32).toString("hex");
     const expiresAtMs = this.now() + BINDING_TICKET_TTL_MS;
-    this.records.set(ticketDigest(token), { patId, expiresAtMs });
+    this.records.set(ticketDigest(token), { patId, expiresAtMs, failedAttempts: 0 });
     return { token, expiresAtMs };
   }
 
@@ -73,7 +90,7 @@ export class BindingTicketManager {
     return this.activePatIds.has(patId);
   }
 
-  /** 校验并独占凭证，绑定成功后撤销同一 PAT 的全部待用链接，失败时允许继续重试。 */
+  /** 校验并独占凭证，绑定成功后撤销同一 PAT 的全部待用链接，失败达上限后立即作废。 */
   async redeem<T>(request: Request, action: (patId: number) => Promise<T>): Promise<T> {
     const token = bearerToken(request);
     const entry = token ? this.activeRecord(token) : undefined;
@@ -92,6 +109,12 @@ export class BindingTicketManager {
         if (candidate.patId === record.patId) this.records.delete(digest);
       }
       return result;
+    } catch (error) {
+      record.failedAttempts += 1;
+      if (record.failedAttempts >= MAX_FAILED_ATTEMPTS_PER_TICKET) {
+        this.records.delete(key);
+      }
+      throw error;
     } finally {
       this.activePatIds.delete(record.patId);
       if (this.now() >= record.expiresAtMs) this.records.delete(key);

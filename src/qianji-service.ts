@@ -264,9 +264,9 @@ export class MoneyTrackService {
 
   async exportBills(accountId: number, input: {format: "csv" | "json"; maxRows: number; bookId?: string; allBooks?: boolean; startTime?: number; endTime?: number; cursor?: string}) {
     return this.withBillAccount(accountId, account => exportBillPages(input.format, input.maxRows,
-      (cursor, limit) => this.listBillsUnlocked(account, cursor ? {cursor} : {
+      (cursor, limit) => this.listBillsUnlocked(account, cursor ? { cursor } : {
         bookId: input.bookId, allBooks: input.allBooks, startTime: input.startTime, endTime: input.endTime, limit,
-      }), input.cursor));
+      }, limit), input.cursor));
   }
 
   private financeContext(account: QianjiAccount) {
@@ -395,14 +395,16 @@ export class MoneyTrackService {
       ? { ...payload, args: { ...args, confirmReimbursementUpgrade: false } }
       : undefined;
     return this.operations.execute(account.uid, requestId, tool, payload, async () => {
+      const restoringFromBackup = tool === "recover_asset_bills" && typeof args.backupPath === "string";
       const required = new Set<string>();
       const visit = (value: unknown) => {
         if (Array.isArray(value)) { value.forEach(visit); return; }
         if (!value || typeof value !== "object") return;
         for (const [key, child] of Object.entries(value)) {
           if (["billId", "sourceBillId", "refundBillId", "reimbursementBillId"].includes(key) && typeof child === "string") required.add(child);
-          else if (["billIds", "sourceBillIds"].includes(key) && Array.isArray(child)) child.forEach(id => required.add(String(id)));
-          else visit(child);
+          else if (["billIds", "sourceBillIds"].includes(key) && Array.isArray(child)) {
+            if (!restoringFromBackup || key !== "billIds") child.forEach(id => required.add(String(id)));
+          } else visit(child);
         }
       };
       visit(args);
@@ -1209,7 +1211,11 @@ export class MoneyTrackService {
     return this.withBillAccount(accountId, account => this.listBillsUnlocked(account, input));
   }
 
-  private async listBillsUnlocked(account: QianjiAccount, input: ListBillsInput): Promise<ListBillsResult> {
+  private async listBillsUnlocked(
+    account: QianjiAccount,
+    input: ListBillsInput,
+    pageLimitOverride?: number,
+  ): Promise<ListBillsResult> {
     if (input.cursor && hasExplicitBillFilters(input)) {
       throw new AppError("INVALID_CURSOR_ARGUMENTS", "使用 cursor 时不能同时传入其他筛选或分页参数");
     }
@@ -1217,11 +1223,16 @@ export class MoneyTrackService {
       ? decodeAdvancedCursor(input.cursor, account.id)
       : undefined;
     if (advancedCursor) {
-      return this.listBillsAdvanced(account, advancedCursor.filters, advancedCursor.offset, advancedCursor.limit);
+      return this.listBillsAdvanced(
+        account,
+        advancedCursor.filters,
+        advancedCursor.offset,
+        pageLimitOverride ?? advancedCursor.limit,
+      );
     }
     if (usesAdvancedBillFilters(input)) {
       const { cursor: _cursor, limit = 20, ...filters } = input;
-      return this.listBillsAdvanced(account, filters, 0, limit);
+      return this.listBillsAdvanced(account, filters, 0, pageLimitOverride ?? limit);
     }
     const decoded = input.cursor ? decodeCursor(input.cursor, account.id) : undefined;
     const bookId = decoded
@@ -1231,7 +1242,7 @@ export class MoneyTrackService {
         : normalizeBookId(input.bookId ?? GLOBAL_SYNC_BOOK_ID);
     if (bookId !== undefined) await this.requireBook(account, bookId);
     if (await this.store.getSyncState(account.id) === undefined) await this.syncUnlocked(account);
-    const limit = decoded?.limit ?? input.limit ?? 20;
+    const limit = pageLimitOverride ?? decoded?.limit ?? input.limit ?? 20;
     const startTime = decoded?.startTime ?? input.startTime;
     const endTime = decoded?.endTime ?? input.endTime;
     const createStartTime = decoded?.createStartTime ?? input.createStartTime;
@@ -1342,7 +1353,13 @@ export class MoneyTrackService {
       const compared = byMoney
         ? billMainMoney(left.raw, left.row.money, left.row.type) - billMainMoney(right.raw, right.row.money, right.row.type)
         : left.row.time - right.row.time;
-      return compared === 0 ? direction * left.row.id.localeCompare(right.row.id) : direction * compared;
+      if (compared !== 0) return direction * compared;
+      if (/^\d+$/.test(left.row.id) && /^\d+$/.test(right.row.id)) {
+        const a = BigInt(left.row.id);
+        const b = BigInt(right.row.id);
+        return a === b ? 0 : direction * (a < b ? -1 : 1);
+      }
+      return direction * left.row.id.localeCompare(right.row.id);
     });
     const page = filtered.slice(offset, offset + limit);
     const nextOffset = offset + page.length;
@@ -2106,7 +2123,10 @@ export class MoneyTrackService {
           let remaining = total;
           for (const [index, id] of orderedIds.entries()) {
             const source = sources.get(id)!;
-            const sourceMoney = Number(source.raw.money);
+            const sourceConversion = publicCurrencyConversion(source.raw);
+            const sourceMoney = sourceConversion
+              ? Number(sourceConversion.sourceAmount)
+              : Number(source.raw.money);
             if (!Number.isFinite(sourceMoney) || sourceMoney < 0) {
               throw new AppError("QIANJI_RESPONSE_INVALID", "钱迹报销源账单金额无效", 502);
             }
@@ -2130,8 +2150,8 @@ export class MoneyTrackService {
             let curr: Record<string, unknown> | undefined;
             if (batchCurrency) {
               const last = index === orderedIds.length - 1;
-              const base = last ? remainingBase : decimalMultiply(money, baseRate);
-              const target = last ? remainingTarget : decimalMultiply(money, targetRate);
+              const base = last ? remainingBase : binaryRound(decimalMultiply(money, baseRate), 2);
+              const target = last ? remainingTarget : binaryRound(decimalMultiply(money, targetRate), 2);
               if (base < 0 || target < 0) {
                 throw new AppError("CURRENCY_DISTRIBUTION_INVALID", "跨币种报销换算余量无效，请调整整批目标或本位金额");
               }
@@ -3895,7 +3915,7 @@ function calculateBudget(options: {
   }
 
   const spendingScope = fullLimit > totalCategoryLimit ? "allExpenses" : "budgetedCategories";
-  const selectedRoots = new Set([...definitions.values()].map((definition) => definition.parentId ?? definition.id));
+  const budgetedCategoryIds = new Set(definitions.keys());
   const usage = new Map<string, BudgetCategoryUsage>();
   const dailySpend = new Map<number, number>();
   const rawById = new Map(options.allRows.map((row) => [row.id, cachedBillObject(row)]));
@@ -3918,7 +3938,9 @@ function calculateBudget(options: {
         if (category?.parentId) addBudgetCategoryUsage(usage, row.cateid, amounts.spend);
       }
     }
-    const included = spendingScope === "allExpenses" || (categoryRoot !== undefined && selectedRoots.has(categoryRoot));
+    const included = spendingScope === "allExpenses"
+      || (row.cateid !== null && budgetedCategoryIds.has(row.cateid))
+      || (categoryRoot !== undefined && budgetedCategoryIds.has(categoryRoot));
     if (included && amounts.spend > 0) {
       const day = startOfDay(row.time);
       dailySpend.set(day, decimalAdd(dailySpend.get(day) ?? 0, amounts.spend));
