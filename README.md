@@ -25,7 +25,7 @@
 | [使用说明](docs/usage.md) | 查询、写入、批量操作、金额及同步规则 |
 | [本地批量对账](docs/reconciliation.md) | 本机导入、候选、计划与批次回执 |
 | [安全说明](docs/security.md) | 凭据管理、账号隔离、登录安全与调试日志 |
-| [兼容性与验收记录](docs/compatibility-4.5.4.md) | Android 4.5.4-1234 联调细节与验证记录 |
+| [兼容性与验收记录（归档）](docs/archive/compatibility-4.5.4.md) | Android 4.5.4-1234 联调细节与历史验证记录 |
 | [开发工作流](docs/development-workflow.md) | 分支、工作目录与协作规范 |
 
 ## 开发
@@ -34,7 +34,7 @@
 
 ```bash
 bun install --frozen-lockfile
-bun run typecheck
+bun run check
 bun run test
 python -B -m unittest discover -s test -p read_bill_test.py
 docker build -t qianji-bridge:local .

@@ -48,7 +48,7 @@
 
 以上为虚构示例地址。地址按 Android 客户端 `Bill.getImageUrl(key, 2)` 规则生成：图片对象键以 `_hg` 结尾时使用 `!huge`，否则使用 `!webporigin`，并将当前图片 CDN 升级为 HTTPS。仅拼接裸对象键可能无法读取。该规则依赖钱迹客户端及当前 CDN，未来可能变化。
 
-超长图片可能被钱迹 CDN 以 `image area too large` 拒绝处理。客户端应报告附件读取失败，具体证据见[兼容性与验收记录](compatibility-4.5.4.md)。
+超长图片可能被钱迹 CDN 以 `image area too large` 拒绝处理。客户端应报告附件读取失败，具体证据见[兼容性与验收记录](archive/compatibility-4.5.4.md)。
 
 图片及地址沿用原账单的账号访问控制，均属于私人资料。未传 `imageIndex` 时，服务只构造地址，不请求图片 CDN。需要自行读取 CDN 时，不附带 MCP PAT、钱迹登录凭据或 cookie。
 

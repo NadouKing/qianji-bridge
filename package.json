@@ -10,6 +10,7 @@
     "start": "bun src/http-server.ts",
     "dev": "bun --watch src/http-server.ts",
     "typecheck": "bun run tsc --noEmit",
+    "check": "bun scripts/check-repo.ts",
     "test": "bun test",
     "reconcile": "bun src/reconcile-cli.ts"
   },

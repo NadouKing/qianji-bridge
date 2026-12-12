@@ -1,6 +1,6 @@
 # 能力升级范围与验收
 
-本页记录 [PR #11](https://github.com/NadouKing/qianji-bridge/pull/11) 的离线验证和隔离服务验收。当前使用与部署见 [README](../README.md)，更早的协议与兼容证据见 [Android 4.5.4](compatibility-4.5.4.md)。
+本页记录 [PR #11](https://github.com/NadouKing/qianji-bridge/pull/11) 的离线验证和隔离服务验收。当前使用与部署见 [README](../../README.md)，更早的协议与兼容证据见 [Android 4.5.4](compatibility-4.5.4.md)。
 
 ## 上游吸收策略
 

@@ -43,8 +43,8 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Typecheck and test
-        run: bun run typecheck && bun run test
+      - name: Check and test
+        run: bun run check && bun run test
 
   verify-image:
     if: github.event_name == 'pull_request'
