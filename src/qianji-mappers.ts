@@ -403,13 +403,17 @@ function nextCreditRepaymentDate(
   return candidate;
 }
 
-/** 将官方原始金额还原为 APP 主金额输入框语义。 */
-function publicMoney(raw: Record<string, unknown>): number {
+/** 按 APK 主输入语义提取公开主金额，跨币种返回源金额，普通收支/转账还原手续费前主金额。 */
+export function publicMoney(
+  raw: Record<string, unknown>,
+  storedMoney: number = Number(raw.money),
+  type: number = Number(raw.type),
+): number {
   const conversion = publicCurrencyConversion(raw);
   if (conversion) return Number(conversion.sourceAmount);
-  return [0, 2, 3, 5].includes(Number(raw.type))
-    ? inputBillMoney(raw.money, billExtra(raw).transfee)
-    : Number(raw.money);
+  return [0, 2, 3, 5].includes(type)
+    ? inputBillMoney(storedMoney, billExtra(raw).transfee)
+    : storedMoney;
 }
 
 /** 将钱迹内部统计位值转换为与 APP 一致的两个开关。 */

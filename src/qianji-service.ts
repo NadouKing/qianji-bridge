@@ -1,5 +1,5 @@
 import { manageDebt, debtDetails, manageInstallment, publicInstallment, verifyCreatedDebt, verifyDeletedDebt, type DebtCommand, type InstallmentCommand } from "./linked-finance.ts";
-import { inTimeZone, validateTimeZone, timeZone, localTime, localDate, localSecond, startOfDay, nextDay, calendarDays, offsetSeconds } from "./time.ts";
+import { inTimeZone, validateTimeZone, timeZone, localDate, localSecond } from "./time.ts";
 import { randomUUID } from "node:crypto";
 import type { CallToolResult, InputRequiredResult } from "@modelcontextprotocol/server";
 import { OperationJournal, type ExpectedBill } from "./operation-journal.ts";
@@ -8,6 +8,23 @@ import { decodeImageBase64, imageIdentity } from "./attachments.ts";
 import { getCatalogObject, manageCatalog, type CatalogObjectKind, type CatalogCommand } from "./catalog-management.ts";
 import { exportBillPages } from "./bill-export.ts";
 import { readRecoveryBackup, remapBillAsset, recoveryFingerprint, saveRecoveryRecord } from "./bill-recovery.ts";
+import {
+  budgetBookRange,
+  calculateBudget,
+  resolveBudgetPeriod,
+} from "./budget-calculator.ts";
+import {
+  advancedBillMatches,
+  billMainMoney,
+  decodeAdvancedCursor,
+  decodeCursor,
+  encodeAdvancedCursor,
+  encodeCursor,
+  hasExplicitBillFilters,
+  normalizeAdvancedBillFilters,
+  normalizeCurrencySymbol,
+  usesAdvancedBillFilters,
+} from "./bill-query.ts";
 
 import {
   applyPatch,
@@ -60,9 +77,7 @@ import {
   type UpdateBillPatch,
   type UpdateRefundPatch,
   type UpdateTransferPatch,
-  MAX_BILL_CURSOR_LENGTH,
   MAX_MONEY,
-  MAX_SEARCH_KEYWORD_LENGTH,
 } from "./bill-rules.ts";
 
 import {
@@ -77,7 +92,6 @@ import { AppError, safeError } from "./errors.ts";
 import { binaryRound, decimalAdd, decimalDivide, decimalMultiply, decimalSubtract } from "./decimal.ts";
 import {
   isCurrencySymbol,
-  isOptionalPositiveLongId,
   isPositiveLongId,
 } from "./ids.ts";
 import {
@@ -97,36 +111,8 @@ import {
   publicTagGroups,
 } from "./qianji-mappers.ts";
 import { QianjiClient, type BudgetPeriod, type PullPage, type SyncBillResult } from "./qianji-client.ts";
-import { calculateBillStatistics, calculateBudgetBillAmounts, type StatisticsUnit } from "./bill-statistics.ts";
+import { calculateBillStatistics, type StatisticsUnit } from "./bill-statistics.ts";
 import { publicRepeatTask, repeatSchedule, validDate, type CreateRepeatTransferInput, type RepeatTaskInput, type RepeatTaskPatch } from "./repeat-tasks.ts";
-
-interface CursorPayload {
-  v: 2;
-  accountId: number;
-  time: number;
-  id: string;
-  bookId?: string;
-  startTime?: number;
-  endTime?: number;
-  createStartTime?: number;
-  createEndTime?: number;
-  type?: number;
-  categoryId?: string;
-  tagId?: string;
-  remarkKeyword?: string;
-  assetId?: string;
-  fromAssetId?: string;
-  targetAssetId?: string;
-  limit: number;
-}
-
-interface AdvancedCursorPayload {
-  v: 3;
-  accountId: number;
-  offset: number;
-  filters: Omit<ListBillsInput, "cursor" | "limit">;
-  limit: number;
-}
 
 interface ReferenceCatalog {
   assets: Record<string, unknown>[];
@@ -222,7 +208,6 @@ export interface CreateMultipleCategoriesInput {
 const DISPLAY_FIELDS = ["category", "fromact", "targetact", "paytype", "bookname"];
 const GLOBAL_SYNC_BOOK_ID = "-1";
 const USER_CACHE_TTL_MS = 4 * 60 * 60 * 1000;
-const KNOWN_BILL_TYPES = new Set([0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 20, 21, 22]);
 const MAX_SYNC_PAGES = 200;
 const BILL_SCAN_LIMIT = 1_000_000_000;
 const CATALOG_TTL_MS = {
@@ -254,6 +239,11 @@ export class MoneyTrackService {
     this.now = now;
     this.recoveryRoot = options.recoveryRoot;
     this.operations = options.operationsRoot ? new OperationJournal(options.operationsRoot) : undefined;
+  }
+
+  /** 是否已显式启用本机恢复备份根目录。 */
+  isRecoveryEnabled(): boolean {
+    return Boolean(this.recoveryRoot);
   }
 
   async operationStatus(accountId: number, requestId: string) {
@@ -3655,13 +3645,6 @@ function requireBaseCurrency(user: Record<string, unknown>): string {
   return currency;
 }
 
-function normalizeCurrencySymbol(value: string, label: string): string {
-  const currency = value.trim();
-  if (!isCurrencySymbol(currency)) throw new AppError("INVALID_CURRENCY", `${label}不能为空`);
-  return currency;
-}
-
-/** 普通收支选择跨币种资产时，APK 将目标资产金额保存为账单主金额。 */
 function storedCommonBillMoney(
   sourceStoredMoney: number,
   currency: Record<string, unknown> | undefined,
@@ -3760,302 +3743,6 @@ function statisticsRange(
   };
 }
 
-type ResolvedBudgetPeriod = {
-  filter: BudgetPeriod;
-  startTime: number;
-  endTime: number;
-};
-
-interface BudgetCategoryDefinition {
-  id: string;
-  name: string;
-  parentId?: string;
-  limit: number;
-}
-
-interface BudgetCategoryUsage {
-  used: number;
-  count: number;
-}
-
-function budgetBookRange(book: Record<string, unknown> | undefined): string | undefined {
-  if (!book || book.config === undefined || book.config === null) return undefined;
-  if (typeof book.config !== "object" || Array.isArray(book.config)) {
-    throw new AppError("QIANJI_RESPONSE_INVALID", "钱迹账本月份范围配置无效", 502);
-  }
-  const range = (book.config as Record<string, unknown>).range;
-  if (range === undefined || range === null || range === "") return undefined;
-  if (typeof range !== "string") throw new AppError("QIANJI_RESPONSE_INVALID", "钱迹账本月份范围配置无效", 502);
-  return range;
-}
-
-function resolveBudgetPeriod(
-  input: BudgetPeriod | undefined,
-  range: string | undefined,
-  nowMs: number,
-): ResolvedBudgetPeriod {
-  const startDay = budgetStartDay(range);
-  let filter = input;
-  if (!filter) {
-    const local = localTime(nowMs / 1000);
-    let year = local.year;
-    let month = local.month;
-    if (Math.floor(nowMs / 1000) < localSecond(year, month, startDay)) {
-      const previous = new Date(Date.UTC(year, month - 2, 1));
-      year = previous.getUTCFullYear();
-      month = previous.getUTCMonth() + 1;
-    }
-    filter = { kind: "month", year, month };
-  }
-  if (!Number.isInteger(filter.year) || filter.year < 1970 || filter.year > 9999) {
-    throw new AppError("INVALID_BUDGET_PERIOD", "预算年份必须是 1970 到 9999 之间的整数");
-  }
-  if (filter.kind === "month") {
-    if (!Number.isInteger(filter.month) || filter.month < 1 || filter.month > 12) {
-      throw new AppError("INVALID_BUDGET_PERIOD", "预算月份必须是 1 到 12 之间的整数");
-    }
-    const startTime = localSecond(filter.year, filter.month, startDay);
-    return {
-      filter,
-      startTime,
-      endTime: localSecond(filter.year, filter.month + 1, startDay) - 1,
-    };
-  }
-  if (filter.kind !== "year") throw new AppError("INVALID_BUDGET_PERIOD", "预算期间只支持月份或年份");
-  return {
-    filter,
-    startTime: localSecond(filter.year, 1, 1),
-    endTime: localSecond(filter.year + 1, 1, 1) - 1,
-  };
-}
-
-function budgetStartDay(range: string | undefined): number {
-  if (!range?.startsWith("m")) return 1;
-  const day = Number(range.slice(1));
-  if (!Number.isSafeInteger(day) || day < 1) {
-    throw new AppError("QIANJI_RESPONSE_INVALID", "钱迹账本月份起始日无效", 502);
-  }
-  return day;
-}
-
-
-function calculateBudget(options: {
-  budgets: Record<string, unknown>[];
-  categories: Record<string, unknown>[];
-  rows: BillRow[];
-  allRows: BillRow[];
-  period: ResolvedBudgetPeriod;
-  currency: string;
-  includeDailyStatistics: boolean;
-  nowMs: number;
-}): Record<string, unknown> {
-  const categoryIndex = new Map<string, { name: string; parentId?: string }>();
-  for (const category of options.categories) indexBudgetCategory(categoryIndex, category);
-  for (const budget of options.budgets) {
-    if (budget.category && typeof budget.category === "object" && !Array.isArray(budget.category)) {
-      indexBudgetCategory(categoryIndex, budget.category as Record<string, unknown>);
-    }
-  }
-
-  let fullLimit = 0;
-  const definitions = new Map<string, BudgetCategoryDefinition>();
-  const order: string[] = [];
-  for (const budget of options.budgets) {
-    const flag = Number(budget.flag);
-    if (flag !== 1 && flag !== 2) continue;
-    const limit = budgetResponseAmount(budget.money);
-    if (flag === 1) {
-      fullLimit = limit;
-      continue;
-    }
-    const id = String(budget.cateid ?? "");
-    const category = categoryIndex.get(id);
-    if (!isPositiveLongId(id) || !category) continue;
-    if (!definitions.has(id)) order.push(id);
-    if (limit > 0) definitions.set(id, { id, ...category, limit });
-    else definitions.delete(id);
-  }
-
-  const parentIds = new Set([...definitions.values()].filter(({ parentId }) => !parentId).map(({ id }) => id));
-  const childrenByParent = new Map<string, BudgetCategoryDefinition[]>();
-  for (const id of order) {
-    const definition = definitions.get(id);
-    if (!definition?.parentId || !parentIds.has(definition.parentId)) continue;
-    const children = childrenByParent.get(definition.parentId) ?? [];
-    children.push(definition);
-    childrenByParent.set(definition.parentId, children);
-  }
-  const rootDefinitions = order.map((id) => definitions.get(id)).filter((definition): definition is BudgetCategoryDefinition =>
-    Boolean(definition && (!definition.parentId || !parentIds.has(definition.parentId)))
-  );
-  const effectiveLimit = (definition: BudgetCategoryDefinition): number => Math.max(
-    definition.limit,
-    (childrenByParent.get(definition.id) ?? []).reduce((total, child) => decimalAdd(total, child.limit), 0),
-  );
-  const totalCategoryLimit = rootDefinitions.reduce((total, definition) =>
-    decimalAdd(total, effectiveLimit(definition)), 0
-  );
-  const configured = fullLimit > 0 || totalCategoryLimit > 0;
-  const period = {
-    ...options.period.filter,
-    startTime: options.period.startTime,
-    endTime: options.period.endTime,
-    timeZone: timeZone(),
-    timezoneOffsetSeconds: offsetSeconds(options.period.startTime),
-  };
-  if (!configured) {
-    return {
-      period,
-      currency: options.currency,
-      configured: false,
-      summary: null,
-      categories: [],
-      ...(options.includeDailyStatistics ? { dailyStatistics: [] } : {}),
-    };
-  }
-
-  const spendingScope = fullLimit > totalCategoryLimit ? "allExpenses" : "budgetedCategories";
-  const budgetedCategoryIds = new Set(definitions.keys());
-  const usage = new Map<string, BudgetCategoryUsage>();
-  const dailySpend = new Map<number, number>();
-  const rawById = new Map(options.allRows.map((row) => [row.id, cachedBillObject(row)]));
-  let allSpend = 0;
-  let excludedFromBudget = 0;
-  for (const row of options.rows) {
-    if (![0, 2, 3, 5, 10].includes(row.type)) continue;
-    const raw = rawById.get(row.id)!;
-    const amounts = calculateBudgetBillAmounts(raw, options.currency, rawById);
-    if (amounts.spend > 0) allSpend = decimalAdd(allSpend, amounts.spend);
-    let categoryRoot: string | undefined;
-    if ([0, 5, 10].includes(row.type)) {
-      if (amounts.excludedFromBudget > 0) {
-        excludedFromBudget = decimalAdd(excludedFromBudget, amounts.excludedFromBudget);
-      }
-      if (row.cateid) {
-        const category = categoryIndex.get(row.cateid);
-        categoryRoot = category?.parentId ?? row.cateid;
-        addBudgetCategoryUsage(usage, categoryRoot, amounts.spend);
-        if (category?.parentId) addBudgetCategoryUsage(usage, row.cateid, amounts.spend);
-      }
-    }
-    const included = spendingScope === "allExpenses"
-      || (row.cateid !== null && budgetedCategoryIds.has(row.cateid))
-      || (categoryRoot !== undefined && budgetedCategoryIds.has(categoryRoot));
-    if (included && amounts.spend > 0) {
-      const day = startOfDay(row.time);
-      dailySpend.set(day, decimalAdd(dailySpend.get(day) ?? 0, amounts.spend));
-    }
-  }
-
-  const categories = rootDefinitions.map((definition) => publicBudgetCategory(
-    definition,
-    effectiveLimit(definition),
-    usage,
-    (childrenByParent.get(definition.id) ?? []).map((child) => publicBudgetCategory(child, child.limit, usage, [])),
-  ));
-  const categorySpend = rootDefinitions.reduce((total, definition) =>
-    decimalAdd(total, usage.get(definition.id)?.used ?? 0), 0
-  );
-  const limit = Math.max(fullLimit, totalCategoryLimit);
-  const used = spendingScope === "allExpenses" ? allSpend : categorySpend;
-  const remaining = decimalSubtract(limit, used);
-  const totalDays = calendarDays(options.period.startTime, options.period.endTime + 1);
-  const now = Math.floor(options.nowMs / 1000);
-  const remainingDays = options.period.filter.kind === "month" && now >= options.period.startTime && now <= options.period.endTime
-    ? calendarDays(startOfDay(now), options.period.endTime + 1)
-    : 0;
-  const summary: Record<string, unknown> = {
-    spendingScope,
-    limit,
-    used,
-    remaining,
-    excludedFromBudgetAmount: excludedFromBudget,
-    dailyAverageBudget: limit / totalDays,
-  };
-  if (remainingDays > 0 && limit > 0 && remaining >= 0) summary.remainingDailyAverage = remaining / remainingDays;
-  return {
-    period,
-    currency: options.currency,
-    configured: true,
-    summary,
-    categories,
-    ...(options.includeDailyStatistics
-      ? { dailyStatistics: publicBudgetDays(options.period, limit, dailySpend) }
-      : {}),
-  };
-}
-
-function indexBudgetCategory(
-  index: Map<string, { name: string; parentId?: string }>,
-  category: Record<string, unknown>,
-): void {
-  const id = String(category.id ?? category.cateid ?? "");
-  if (!isPositiveLongId(id)) return;
-  const parentId = String(category.parentid ?? "-1");
-  index.set(id, {
-    name: String(category.name ?? ""),
-    ...(isPositiveLongId(parentId) ? { parentId } : {}),
-  });
-  for (const child of categoryChildren(category)) indexBudgetCategory(index, child);
-}
-
-function budgetResponseAmount(value: unknown): number {
-  const amount = Number(value);
-  if (!Number.isFinite(amount) || amount < 0) {
-    throw new AppError("QIANJI_RESPONSE_INVALID", "钱迹预算金额无效", 502);
-  }
-  return amount;
-}
-
-function addBudgetCategoryUsage(
-  usage: Map<string, BudgetCategoryUsage>,
-  categoryId: string,
-  spend: number,
-): void {
-  const current = usage.get(categoryId) ?? { used: 0, count: 0 };
-  if (spend > 0) current.used = decimalAdd(current.used, spend);
-  current.count++;
-  usage.set(categoryId, current);
-}
-
-function publicBudgetCategory(
-  definition: BudgetCategoryDefinition,
-  limit: number,
-  usage: Map<string, BudgetCategoryUsage>,
-  children: Record<string, unknown>[],
-): Record<string, unknown> {
-  const current = usage.get(definition.id) ?? { used: 0, count: 0 };
-  return {
-    categoryId: definition.id,
-    name: definition.name,
-    limit,
-    used: current.used,
-    remaining: decimalSubtract(limit, current.used),
-    billCount: current.count,
-    children,
-  };
-}
-
-function publicBudgetDays(
-  period: ResolvedBudgetPeriod,
-  limit: number,
-  spending: Map<number, number>,
-): Record<string, unknown>[] {
-  const result: Record<string, unknown>[] = [];
-  let cumulativeSpend = 0;
-  for (let time = period.startTime; time <= period.endTime; time = nextDay(time)) {
-    const spend = spending.get(time) ?? 0;
-    cumulativeSpend = decimalAdd(cumulativeSpend, spend);
-    result.push({
-      date: localDate(time),
-      spend,
-      cumulativeSpend,
-      remaining: decimalSubtract(limit, cumulativeSpend),
-    });
-  }
-  return result;
-}
-
 /** 将钱迹平台注册代码映射为不含联系方式的注册方式。 */
 function registrationMethodName(platform: number): string | undefined {
   // APK 对 2/6 返回手机号或邮箱原文，这里只披露注册方式，避免暴露联系方式。
@@ -4097,265 +3784,6 @@ function writeConfirmationFailed(detail: string): AppError {
     `${detail}，远端操作不会自动回滚，请调用 refresh_cache 重试同步`,
     502,
   );
-}
-
-/** 将受账号和筛选条件约束的分页状态编码为连续十六进制游标。 */
-function encodeCursor(cursor: CursorPayload): string {
-  return `c_${Buffer.from(JSON.stringify(cursor)).toString("hex")}`;
-}
-
-function encodeAdvancedCursor(cursor: AdvancedCursorPayload): string {
-  return `c3_${Buffer.from(JSON.stringify(cursor)).toString("hex")}`;
-}
-
-/** Do not log SyntaxError.message: runtimes may include private cursor contents. */
-function invalidCursor(error: unknown): AppError {
-  if (error instanceof SyntaxError) console.error("账单分页游标解析失败：INVALID_CURSOR_JSON");
-  return new AppError("INVALID_CURSOR", "账单分页游标无效");
-}
-
-function decodeCursorJson(cursor: string, prefix: "c_" | "c3_"): unknown {
-  const encoded = cursor.slice(prefix.length);
-  if (!cursor.startsWith(prefix) || cursor.length > MAX_BILL_CURSOR_LENGTH ||
-      encoded.length % 2 !== 0 || !/^[0-9a-f]+$/.test(encoded)) throw new Error();
-  return JSON.parse(Buffer.from(encoded, "hex").toString("utf8"));
-}
-
-function decodeAdvancedCursor(cursor: string, accountId: number): AdvancedCursorPayload {
-  try {
-    const value = decodeCursorJson(cursor, "c3_") as Partial<AdvancedCursorPayload>;
-    if (
-      value.v !== 3 ||
-      value.accountId !== accountId ||
-      !Number.isInteger(value.offset) || value.offset! < 0 ||
-      !Number.isInteger(value.limit) || value.limit! < 1 || value.limit! > 100 ||
-      !validAdvancedCursorFilters(value.filters)
-    ) throw new Error();
-    return { ...value, filters: normalizeAdvancedBillFilters(value.filters) } as AdvancedCursorPayload;
-  } catch (error) {
-    throw invalidCursor(error);
-  }
-}
-
-/** 解码并完整校验分页游标，防止跨账号或非法筛选状态复用。 */
-function decodeCursor(cursor: string, accountId: number): CursorPayload {
-  try {
-    const value = decodeCursorJson(cursor, "c_") as Partial<CursorPayload>;
-    if (
-      value.v !== 2 ||
-      value.accountId !== accountId ||
-      !isNonnegativeInteger(value.time) ||
-      typeof value.id !== "string" ||
-      !isPositiveLongId(value.id) ||
-      !Number.isInteger(value.limit) ||
-      value.limit! < 1 ||
-      value.limit! > 100 ||
-      (value.bookId !== undefined && !isOptionalPositiveLongId(value.bookId)) ||
-      (value.startTime !== undefined && !isNonnegativeInteger(value.startTime)) ||
-      (value.endTime !== undefined && !isNonnegativeInteger(value.endTime)) ||
-      (value.startTime !== undefined && value.endTime !== undefined && value.startTime > value.endTime) ||
-      (value.createStartTime !== undefined && !isNonnegativeInteger(value.createStartTime)) ||
-      (value.createEndTime !== undefined && !isNonnegativeInteger(value.createEndTime)) ||
-      (value.createStartTime !== undefined && value.createEndTime !== undefined && value.createStartTime > value.createEndTime) ||
-      (value.type !== undefined && (!Number.isInteger(value.type) || !KNOWN_BILL_TYPES.has(value.type))) ||
-      (value.categoryId !== undefined && !isPositiveLongId(value.categoryId)) ||
-      (value.tagId !== undefined && (typeof value.tagId !== "string" || value.tagId.length === 0)) ||
-      (value.remarkKeyword !== undefined && (typeof value.remarkKeyword !== "string" || value.remarkKeyword.trim().length === 0 || value.remarkKeyword.length > MAX_SEARCH_KEYWORD_LENGTH)) ||
-      (value.assetId !== undefined && (typeof value.assetId !== "string" || !isOptionalPositiveLongId(value.assetId))) ||
-      (value.fromAssetId !== undefined && (typeof value.fromAssetId !== "string" || !isOptionalPositiveLongId(value.fromAssetId))) ||
-      (value.targetAssetId !== undefined && (typeof value.targetAssetId !== "string" || !isOptionalPositiveLongId(value.targetAssetId)))
-    ) {
-      throw new Error();
-    }
-    return value as CursorPayload;
-  } catch (error) {
-    throw invalidCursor(error);
-  }
-}
-
-/** 验证可被调用方篡改的高级游标内容，边界与 MCP 输入 schema 一致。 */
-function validAdvancedCursorFilters(value: unknown): value is Omit<ListBillsInput, "cursor" | "limit"> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const filters = value as Record<string, unknown>;
-  const allowed = new Set([
-    "bookId", "allBooks", "startTime", "endTime", "createStartTime", "createEndTime", "type", "types",
-    "minMoney", "maxMoney", "categoryId", "categoryIds", "includeSubcategories", "tagId", "tagIds",
-    "tagMatch", "remarkKeyword", "assetId", "assetIds", "fromAssetId", "targetAssetId", "source",
-    "memberIds", "currency", "noAsset", "noTags", "excludeFromIncomeExpense", "excludeFromBudget", "sort",
-  ]);
-  if (Object.keys(filters).some((key) => !allowed.has(key))) return false;
-  const optional = (key: string, check: (candidate: unknown) => boolean): boolean =>
-    filters[key] === undefined || check(filters[key]);
-  const list = (key: string, check: (candidate: unknown) => boolean): boolean =>
-    optional(key, (candidate) => Array.isArray(candidate) && candidate.length >= 1 && candidate.length <= 100 && candidate.every(check));
-  const id = (candidate: unknown): boolean => typeof candidate === "string" && isPositiveLongId(candidate);
-  const referenceId = (candidate: unknown): boolean => typeof candidate === "string" && isOptionalPositiveLongId(candidate);
-  const time = (candidate: unknown): boolean => isNonnegativeInteger(candidate);
-  const money = (candidate: unknown): boolean =>
-    typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 0 && candidate <= MAX_MONEY;
-  const text = (candidate: unknown, max: number): boolean =>
-    typeof candidate === "string" && candidate.trim().length > 0 && candidate.length <= max;
-  const knownType = (candidate: unknown): boolean => typeof candidate === "number" && Number.isInteger(candidate) && KNOWN_BILL_TYPES.has(candidate);
-  const bool = (candidate: unknown): boolean => typeof candidate === "boolean";
-  return optional("bookId", referenceId) && optional("allBooks", bool) &&
-    optional("startTime", time) && optional("endTime", time) &&
-    optional("createStartTime", time) && optional("createEndTime", time) &&
-    optional("type", knownType) && list("types", knownType) &&
-    optional("minMoney", money) && optional("maxMoney", money) &&
-    optional("categoryId", id) && list("categoryIds", id) && optional("includeSubcategories", bool) &&
-    optional("tagId", (candidate) => typeof candidate === "string" && candidate.length > 0) &&
-    list("tagIds", (candidate) => typeof candidate === "string" && candidate.length > 0) &&
-    optional("tagMatch", (candidate) => candidate === "any" || candidate === "all") &&
-    optional("remarkKeyword", (candidate) => text(candidate, MAX_SEARCH_KEYWORD_LENGTH)) &&
-    optional("assetId", referenceId) && list("assetIds", id) &&
-    optional("fromAssetId", referenceId) && optional("targetAssetId", referenceId) &&
-    optional("source", (candidate) => [0, 2, 120, 121, 122].includes(Number(candidate)) && typeof candidate === "number") &&
-    list("memberIds", (candidate) => typeof candidate === "string" && candidate.length > 0) &&
-    optional("currency", (candidate) => typeof candidate === "string" && isCurrencySymbol(candidate)) &&
-    optional("noAsset", bool) && optional("noTags", bool) &&
-    optional("excludeFromIncomeExpense", bool) && optional("excludeFromBudget", bool) &&
-    optional("sort", (candidate) => typeof candidate === "string" && ["timeDesc", "timeAsc", "moneyDesc", "moneyAsc"].includes(candidate));
-}
-
-/** 判断请求是否在游标之外又显式提供了筛选或分页参数。 */
-function hasExplicitBillFilters(input: ListBillsInput): boolean {
-  return input.bookId !== undefined ||
-    input.allBooks !== undefined ||
-    input.startTime !== undefined ||
-    input.endTime !== undefined ||
-    input.createStartTime !== undefined ||
-    input.createEndTime !== undefined ||
-    input.type !== undefined ||
-    input.types !== undefined ||
-    input.minMoney !== undefined ||
-    input.maxMoney !== undefined ||
-    input.categoryId !== undefined ||
-    input.categoryIds !== undefined ||
-    input.includeSubcategories !== undefined ||
-    input.tagId !== undefined ||
-    input.tagIds !== undefined ||
-    input.tagMatch !== undefined ||
-    input.remarkKeyword !== undefined ||
-    input.assetId !== undefined ||
-    input.assetIds !== undefined ||
-    input.fromAssetId !== undefined ||
-    input.targetAssetId !== undefined ||
-    input.source !== undefined ||
-    input.memberIds !== undefined ||
-    input.currency !== undefined ||
-    input.noAsset !== undefined ||
-    input.noTags !== undefined ||
-    input.excludeFromIncomeExpense !== undefined ||
-    input.excludeFromBudget !== undefined ||
-    input.sort !== undefined ||
-    input.limit !== undefined;
-}
-
-function usesAdvancedBillFilters(input: ListBillsInput): boolean {
-  return input.types !== undefined || input.minMoney !== undefined || input.maxMoney !== undefined ||
-    input.categoryIds !== undefined || input.includeSubcategories !== undefined || input.tagIds !== undefined ||
-    input.tagMatch !== undefined || input.assetIds !== undefined || input.source !== undefined ||
-    input.memberIds !== undefined || input.currency !== undefined || input.noAsset !== undefined ||
-    input.noTags !== undefined || input.excludeFromIncomeExpense !== undefined ||
-    input.excludeFromBudget !== undefined || input.sort !== undefined;
-}
-
-function normalizeAdvancedBillFilters(
-  input: Omit<ListBillsInput, "cursor" | "limit">,
-): Omit<ListBillsInput, "cursor" | "limit"> {
-  if (input.startTime !== undefined && input.endTime !== undefined && input.startTime > input.endTime) {
-    throw new AppError("INVALID_TIME_RANGE", "startTime 不能晚于 endTime");
-  }
-  if (input.createStartTime !== undefined && input.createEndTime !== undefined && input.createStartTime > input.createEndTime) {
-    throw new AppError("INVALID_TIME_RANGE", "createStartTime 不能晚于 createEndTime");
-  }
-  if (input.minMoney !== undefined && input.maxMoney !== undefined && input.minMoney > input.maxMoney) {
-    throw new AppError("INVALID_MONEY_RANGE", "minMoney 不能大于 maxMoney");
-  }
-  if (input.type !== undefined && input.types !== undefined) throw new AppError("INVALID_FILTER", "type 和 types 不能同时传入");
-  if (input.categoryId !== undefined && input.categoryIds !== undefined) throw new AppError("INVALID_FILTER", "categoryId 和 categoryIds 不能同时传入");
-  if (input.tagId !== undefined && input.tagIds !== undefined) throw new AppError("INVALID_FILTER", "tagId 和 tagIds 不能同时传入");
-  if (input.assetId !== undefined && input.assetIds !== undefined) throw new AppError("INVALID_FILTER", "assetId 和 assetIds 不能同时传入");
-  if (input.noAsset && (input.assetId !== undefined || input.assetIds !== undefined || input.fromAssetId !== undefined || input.targetAssetId !== undefined)) {
-    throw new AppError("INVALID_FILTER", "noAsset 不能与资产 ID 筛选同时使用");
-  }
-  if (input.noTags && (input.tagId !== undefined || input.tagIds !== undefined)) {
-    throw new AppError("INVALID_FILTER", "noTags 不能与标签 ID 筛选同时使用");
-  }
-  if (input.types?.some((type) => !KNOWN_BILL_TYPES.has(type))) throw new AppError("INVALID_FILTER", "types 包含未知账单类型");
-  if (input.currency !== undefined && !isCurrencySymbol(input.currency)) throw new AppError("INVALID_CURRENCY", "currency 不能为空");
-  return {
-    ...input,
-    types: input.types ? [...new Set(input.types)] : undefined,
-    categoryIds: input.categoryIds ? [...new Set(input.categoryIds.map(normalizeCategoryId))] : undefined,
-    tagIds: input.tagIds ? [...new Set(input.tagIds)] : undefined,
-    assetIds: input.assetIds ? [...new Set(input.assetIds.map(normalizeAssetId))] : undefined,
-    memberIds: input.memberIds ? [...new Set(input.memberIds)] : undefined,
-    currency: input.currency === undefined ? undefined : normalizeCurrencySymbol(input.currency, "筛选币种"),
-    remarkKeyword: input.remarkKeyword?.trim(),
-    tagMatch: input.tagIds ? input.tagMatch ?? "any" : undefined,
-    includeSubcategories: input.categoryIds ? input.includeSubcategories ?? true : undefined,
-    sort: input.sort ?? "timeDesc",
-  };
-}
-
-function advancedBillMatches(
-  raw: Record<string, unknown>,
-  row: { type: number; money: number; cateid: string | null; assetid: string },
-  filters: Omit<ListBillsInput, "cursor" | "limit">,
-  baseCurrency?: string,
-): boolean {
-  const money = billMainMoney(raw, row.money, row.type);
-  if (filters.type !== undefined && row.type !== filters.type) return false;
-  if (filters.types && !filters.types.includes(row.type)) return false;
-  if (filters.minMoney !== undefined && money < filters.minMoney) return false;
-  if (filters.maxMoney !== undefined && money > filters.maxMoney) return false;
-  if (filters.categoryId !== undefined && row.cateid !== filters.categoryId) return false;
-  if (filters.categoryIds && (row.cateid === null || !filters.categoryIds.includes(row.cateid))) return false;
-  if (filters.assetId !== undefined && row.assetid !== filters.assetId) return false;
-  const assetIds = [String(raw.assetid ?? "-1"), String(raw.fromid ?? "-1"), String(raw.targetid ?? "-1")];
-  if (filters.assetIds && !assetIds.some((id) => filters.assetIds!.includes(id))) return false;
-  if (filters.noAsset && assetIds.some(isPositiveLongId)) return false;
-  const tags = tagIdsFrom(raw);
-  if (filters.tagId !== undefined && !tags.includes(filters.tagId)) return false;
-  if (filters.tagIds) {
-    const matches = filters.tagMatch === "all"
-      ? filters.tagIds.every((tag) => tags.includes(tag))
-      : filters.tagIds.some((tag) => tags.includes(tag));
-    if (!matches) return false;
-  }
-  if (filters.noTags && tags.length > 0) return false;
-  if (filters.source !== undefined && !matchesBillSource(raw, filters.source)) return false;
-  if (filters.memberIds && !filters.memberIds.includes(publicUserId(raw.userid))) return false;
-  if (filters.currency !== undefined) {
-    const conversion = publicCurrencyConversion(raw);
-    if ((conversion ? conversion.sourceCurrency : baseCurrency) !== filters.currency) return false;
-  }
-  const flag = Number(billExtra(raw).flag ?? 0);
-  if (filters.excludeFromIncomeExpense !== undefined && ((flag & 1) !== 0) !== filters.excludeFromIncomeExpense) return false;
-  if (filters.excludeFromBudget !== undefined && ((flag & 2) !== 0) !== filters.excludeFromBudget) return false;
-  return true;
-}
-
-/** 与账单列表输出一致的 APP 主金额，用于高级金额筛选和排序。 */
-function billMainMoney(raw: Record<string, unknown>, storedMoney: number, type: number): number {
-  const conversion = publicCurrencyConversion(raw);
-  if (conversion) return Number(conversion.sourceAmount);
-  return [0, 2, 3, 5].includes(type)
-    ? inputBillMoney(storedMoney, billExtra(raw).transfee)
-    : storedMoney;
-}
-
-function matchesBillSource(raw: Record<string, unknown>, source: number): boolean {
-  const platform = Number(raw.platform ?? 0);
-  if (source === 120) return platform === 120 || (platform === 1 && Number(raw.importpackid ?? 0) > 1_610_208_000);
-  if (source === 2) return platform >= 2 && ![120, 121, 122].includes(platform);
-  return platform === source;
-}
-
-/** 判断值是否为非负整数。 */
-function isNonnegativeInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0;
 }
 
 /** 按 APK 兼容规则拒绝其他用户账单，报销场景要求所有者字段严格存在。 */
