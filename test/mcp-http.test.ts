@@ -79,12 +79,6 @@ const BUSINESS_TOOLS = [
   "list_tags",
   "move_category",
   "refresh_cache",
-  "recover_asset_bills",
-  "restore_asset_balance",
-  "restore_bill_category",
-  "rebuild_reimbursement",
-  "recover_debt_wallet",
-  "discard_unused_wallet",
   "reimburse_bills",
   "reorder_categories",
   "reorder_tag_groups",
@@ -95,6 +89,15 @@ const BUSINESS_TOOLS = [
   "update_refund",
   "update_tags",
   "update_transfer",
+].sort();
+
+const RECOVERY_TOOLS = [
+  "recover_asset_bills",
+  "restore_asset_balance",
+  "restore_bill_category",
+  "rebuild_reimbursement",
+  "recover_debt_wallet",
+  "discard_unused_wallet",
 ].sort();
 
 test("MCP writes use durable receipts across connections, require IDs when enabled and query original status", async t => {
@@ -200,6 +203,7 @@ function setupApp(options: {
   fetch?: QianjiFetch;
   bindingNow?: () => number;
   operationsRoot?: string;
+  recoveryRoot?: string;
 } = {}) {
   const role = options.role ?? "user";
   const store = new Store(":memory:");
@@ -214,7 +218,7 @@ function setupApp(options: {
   const service = new MoneyTrackService(
     store,
     new QianjiClient({ fetch: options.fetch ?? (async () => { throw new Error("unexpected upstream call"); }) }),
-    Date.now, { operationsRoot: options.operationsRoot },
+    Date.now, { operationsRoot: options.operationsRoot, recoveryRoot: options.recoveryRoot },
   );
   const config: AppConfig = {
     host: "127.0.0.1",
@@ -223,6 +227,7 @@ function setupApp(options: {
     publicMcpUrl: new URL("http://test.local/mcp"),
     apiServer: new URL("https://api.qianjiapp.com"),
     superadminPat: ADMIN_PAT,
+    recoveryRoot: options.recoveryRoot,
   };
   const bindingTickets = new BindingTicketManager(options.bindingNow);
   const app = createHttpApplication(config, store, service, bindingTickets);
@@ -452,7 +457,7 @@ test("服务器级说明通过 discover 返回", async (t) => {
   for (const [index, line] of serverInstructions.split("\n").entries()) {
     if (line.trim()) assertInstructionLinePunctuation(line, `serverInstructions line ${index + 1}`);
   }
-  for (const toolName of BUSINESS_TOOLS) {
+  for (const toolName of [...BUSINESS_TOOLS, ...RECOVERY_TOOLS]) {
     assert.equal(serverInstructions.includes("`" + toolName + "`"), true, `server instructions must cover ${toolName}`);
   }
   assert.match(serverInstructions, /账本.*list_books.*nameKeyword/);
@@ -481,6 +486,41 @@ test("服务器级说明通过 discover 返回", async (t) => {
 
   await client.connect(transport(app, token));
   assert.equal(client.getInstructions(), serverInstructions.trim());
+});
+
+test("配置 recoveryRoot 后按开关暴露 6 个本机恢复工具并符合契约", async (t) => {
+  const { store, app, token } = setupApp({ recoveryRoot: tmpdir() });
+  t.after(async () => {
+    await app.close();
+    store.close();
+  });
+  const client = new Client(
+    { name: "recovery-tools-test", version: "1.0.0" },
+    { versionNegotiation: { mode: { pin: "2026-07-28" } } },
+  );
+  t.after(() => client.close());
+
+  await client.connect(transport(app, token));
+  const { tools } = await client.listTools();
+  assert.deepEqual(
+    tools.map(({ name }) => name).sort(),
+    [...BUSINESS_TOOLS, ...RECOVERY_TOOLS].sort(),
+  );
+  for (const tool of tools.filter(({ name }) => RECOVERY_TOOLS.includes(name))) {
+    assertShortDisplayPunctuation(tool.description ?? "", `${tool.name}.description`);
+    assertDescriptionPunctuation(tool.inputSchema, `${tool.name}.inputSchema`);
+    assertDescriptionPunctuation(tool.outputSchema, `${tool.name}.outputSchema`);
+    assertCamelCaseProperties(tool.inputSchema);
+    assertCamelCaseProperties(tool.outputSchema);
+    assertPropertyDescriptions(tool.inputSchema);
+    assertPropertyDescriptions(tool.outputSchema);
+    assertChoiceDescriptions(tool.inputSchema, `${tool.name}.inputSchema`);
+    assertChoiceDescriptions(tool.outputSchema, `${tool.name}.outputSchema`);
+    assertUnitDescriptions(tool.inputSchema, `${tool.name}.inputSchema`);
+    assertUnitDescriptions(tool.outputSchema, `${tool.name}.outputSchema`);
+    assertInputContract(tool.inputSchema, `${tool.name}.inputSchema`);
+    assertQianjiNumericIdInputRanges(tool.inputSchema, `${tool.name}.inputSchema`);
+  }
 });
 
 test("普通 PAT 使用 2026-07-28 并取得当前业务工具契约", async (t) => {

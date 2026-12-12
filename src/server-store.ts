@@ -355,16 +355,40 @@ export class ServerStore implements DataStore {
 
 /** 将服务端数据库行转换为 PAT 领域对象。 */
 function patFromRow(row: Row): PatRecord {
-  return { id: Number(row.id), accountId: row.account_id === null ? null : Number(row.account_id), uid: row.uid === null ? null : String(row.uid), token: String(row.token), role: String(row.role) as PatRecord["role"], remark: String(row.remark), expiresAt: row.expires_at === null ? null : Number(row.expires_at), createdAt: Number(row.created_at) };
+  return {
+    id: Number(row.id),
+    accountId: row.account_id === null ? null : Number(row.account_id),
+    uid: row.uid === null ? null : String(row.uid),
+    token: String(row.token),
+    role: String(row.role) as PatRecord["role"],
+    remark: String(row.remark),
+    expiresAt: row.expires_at === null ? null : Number(row.expires_at),
+    createdAt: Number(row.created_at),
+  };
 }
 
 function patConnectionFromRow(row: Row): PatConnection {
-  return { patId: Number(row.pat_id), accountId: row.account_id === null ? null : Number(row.account_id), uid: row.uid === null ? null : String(row.uid), loginIdentifier: row.login_identifier === null ? null : String(row.login_identifier) };
+  return {
+    patId: Number(row.pat_id),
+    accountId: row.account_id === null ? null : Number(row.account_id),
+    uid: row.uid === null ? null : String(row.uid),
+    loginIdentifier: row.login_identifier === null ? null : String(row.login_identifier),
+  };
 }
 
 /** 将服务端数据库行转换为账单查询对象。 */
 function billFromRow(row: Row): BillRow {
-  return { id: String(row.id), bookid: String(row.bookid), time: Number(row.time), type: Number(row.type), money: Number(row.money), cateid: String(row.cateid) === "-1" ? null : String(row.cateid), assetid: String(row.assetid), remark: String(row.remark), rawJson: String(row.raw_json) };
+  return {
+    id: String(row.id),
+    bookid: String(row.bookid),
+    time: Number(row.time),
+    type: Number(row.type),
+    money: Number(row.money),
+    cateid: String(row.cateid) === "-1" ? null : String(row.cateid),
+    assetid: String(row.assetid),
+    remark: String(row.remark),
+    rawJson: String(row.raw_json),
+  };
 }
 
 /** 返回当前 Unix 秒。 */
@@ -374,16 +398,67 @@ function unixNow(): number {
 
 /** 按数据库方言生成当前 Schema 语句。 */
 function schemaStatements(dialect: Dialect): string[] {
-  const serial = dialect === "postgres" ? "BIGSERIAL PRIMARY KEY" : "BIGINT AUTO_INCREMENT PRIMARY KEY";
-  const text = dialect === "postgres" ? "TEXT" : "LONGTEXT";
-  const double = dialect === "postgres" ? "DOUBLE PRECISION" : "DOUBLE";
-  const adminColumn = dialect === "mysql" ? ", admin_guard VARCHAR(5) GENERATED ALWAYS AS (CASE WHEN role = 'admin' THEN 'admin' ELSE NULL END) STORED UNIQUE" : "";
+  const isMysql = dialect === "mysql";
+  const engine = isMysql ? " ENGINE=InnoDB" : "";
+  const serial = isMysql ? "BIGINT AUTO_INCREMENT PRIMARY KEY" : "BIGSERIAL PRIMARY KEY";
+  const text = isMysql ? "LONGTEXT" : "TEXT";
+  const double = isMysql ? "DOUBLE" : "DOUBLE PRECISION";
+  const numericId = isMysql ? "DECIMAL(65,0)" : "NUMERIC";
+  const adminColumn = isMysql
+    ? ", admin_guard VARCHAR(5) GENERATED ALWAYS AS (CASE WHEN role = 'admin' THEN 'admin' ELSE NULL END) STORED UNIQUE"
+    : "";
   const statements = [
-    `CREATE TABLE IF NOT EXISTS accounts (id ${serial}, uid VARCHAR(255)${dialect === "mysql" ? " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin" : ""} NOT NULL UNIQUE, utoken TEXT NOT NULL, devid VARCHAR(255) NOT NULL, login_identifier VARCHAR(320), created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL, user_json ${text}, user_refreshed_at_ms BIGINT, time_zone VARCHAR(100) NOT NULL DEFAULT 'Asia/Shanghai')${dialect === "mysql" ? " ENGINE=InnoDB" : ""}`,
-    `CREATE TABLE IF NOT EXISTS pats (id ${serial}, account_id BIGINT, token VARCHAR(255)${dialect === "mysql" ? " CHARACTER SET ascii COLLATE ascii_bin" : ""} NOT NULL UNIQUE, role VARCHAR(5) NOT NULL CHECK (role IN ('admin', 'user')), remark VARCHAR(100) NOT NULL, expires_at BIGINT, created_at BIGINT NOT NULL${adminColumn}, FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE)${dialect === "mysql" ? " ENGINE=InnoDB" : ""}`,
-    `CREATE TABLE IF NOT EXISTS sync_state (account_id BIGINT PRIMARY KEY, lasttimes_json ${text} NOT NULL, FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE)${dialect === "mysql" ? " ENGINE=InnoDB" : ""}`,
-    `CREATE TABLE IF NOT EXISTS catalog_cache (account_id BIGINT NOT NULL, kind VARCHAR(10) NOT NULL, scope VARCHAR(255) NOT NULL, data_json ${text} NOT NULL, refreshed_at_ms BIGINT NOT NULL, CONSTRAINT qianji_catalog_kind_check CHECK (kind IN ('books', 'assets', 'categories', 'tags', 'currencies')), PRIMARY KEY (account_id, kind, scope), FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE)${dialect === "mysql" ? " ENGINE=InnoDB" : ""}`,
-    `CREATE TABLE IF NOT EXISTS bills (account_id BIGINT NOT NULL, id ${dialect === "postgres" ? "NUMERIC" : "DECIMAL(65,0)"} NOT NULL, bookid ${dialect === "postgres" ? "NUMERIC" : "DECIMAL(65,0)"} NOT NULL, time BIGINT NOT NULL, type INTEGER NOT NULL, money ${double} NOT NULL, cateid ${dialect === "postgres" ? "NUMERIC" : "DECIMAL(65,0)"} NOT NULL, assetid ${dialect === "postgres" ? "NUMERIC" : "DECIMAL(65,0)"} NOT NULL, remark VARCHAR(500) NOT NULL, raw_json ${text} NOT NULL, PRIMARY KEY (account_id, id), FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE${dialect === "mysql" ? ", KEY bills_query_idx (account_id, time DESC, id DESC)" : ""})${dialect === "mysql" ? " ENGINE=InnoDB" : ""}`,
+    `CREATE TABLE IF NOT EXISTS accounts (
+      id ${serial},
+      uid VARCHAR(255)${isMysql ? " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin" : ""} NOT NULL UNIQUE,
+      utoken TEXT NOT NULL,
+      devid VARCHAR(255) NOT NULL,
+      login_identifier VARCHAR(320),
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL,
+      user_json ${text},
+      user_refreshed_at_ms BIGINT,
+      time_zone VARCHAR(100) NOT NULL DEFAULT 'Asia/Shanghai'
+    )${engine}`,
+    `CREATE TABLE IF NOT EXISTS pats (
+      id ${serial},
+      account_id BIGINT,
+      token VARCHAR(255)${isMysql ? " CHARACTER SET ascii COLLATE ascii_bin" : ""} NOT NULL UNIQUE,
+      role VARCHAR(5) NOT NULL CHECK (role IN ('admin', 'user')),
+      remark VARCHAR(100) NOT NULL,
+      expires_at BIGINT,
+      created_at BIGINT NOT NULL${adminColumn},
+      FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+    )${engine}`,
+    `CREATE TABLE IF NOT EXISTS sync_state (
+      account_id BIGINT PRIMARY KEY,
+      lasttimes_json ${text} NOT NULL,
+      FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+    )${engine}`,
+    `CREATE TABLE IF NOT EXISTS catalog_cache (
+      account_id BIGINT NOT NULL,
+      kind VARCHAR(10) NOT NULL,
+      scope VARCHAR(255) NOT NULL,
+      data_json ${text} NOT NULL,
+      refreshed_at_ms BIGINT NOT NULL,
+      CONSTRAINT qianji_catalog_kind_check CHECK (kind IN ('books', 'assets', 'categories', 'tags', 'currencies')),
+      PRIMARY KEY (account_id, kind, scope),
+      FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+    )${engine}`,
+    `CREATE TABLE IF NOT EXISTS bills (
+      account_id BIGINT NOT NULL,
+      id ${numericId} NOT NULL,
+      bookid ${numericId} NOT NULL,
+      time BIGINT NOT NULL,
+      type INTEGER NOT NULL,
+      money ${double} NOT NULL,
+      cateid ${numericId} NOT NULL,
+      assetid ${numericId} NOT NULL,
+      remark VARCHAR(500) NOT NULL,
+      raw_json ${text} NOT NULL,
+      PRIMARY KEY (account_id, id),
+      FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE${isMysql ? ", KEY bills_query_idx (account_id, time DESC, id DESC)" : ""}
+    )${engine}`,
   ];
   if (dialect === "postgres") {
     statements.splice(2, 0, "CREATE UNIQUE INDEX IF NOT EXISTS pats_single_admin_idx ON pats(role) WHERE role = 'admin'");
