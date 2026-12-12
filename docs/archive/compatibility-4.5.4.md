@@ -53,7 +53,7 @@ APK、反编译源码、真实账号数据不提交到本仓库。
 | 普通收支 | `create_bills`、`update_bills`、`delete_bills` | `/bill/syncall` 入口和本地写入确认、部分成功、退款/报销关联限制有测试；人工只在测试账本验证金额、分类、标签、日期和删除范围 |
 | 转账/信用卡还款 | `create_transfer`、`update_transfer` | 通过账单同步写入，转入转出、手续费/优惠与币种有测试；人工检查双边余额与还款标识 |
 | 退款 | `create_refund`、`update_refund`、`delete_refund` | `/bill/refund2` 和账单同步入口存在，关系和限额有测试；人工验证部分退款、二次退款、修改及删除后的原账单 |
-| 报销 | `reimburse_bills`、`delete_reimbursement`、`cancel_reimbursements` | `/baoxiao/baoxiao`、`upgradev2`、`cancelbaoxiao` 参数已对照，人工验证部分/整笔报销及取消。现行确认流程见[报销迁移](usage.md#报销迁移) |
+| 报销 | `reimburse_bills`、`delete_reimbursement`、`cancel_reimbursements` | `/baoxiao/baoxiao`、`upgradev2`、`cancelbaoxiao` 参数已对照，人工验证部分/整笔报销及取消。现行确认流程见[报销迁移](../usage.md#报销迁移) |
 | 分类创建 | `create_categories`、`create_subcategories` | `submitv2`、`submitmultiple` 参数、父级、默认账本已检查；人工验证同名项、重复子分类返回及刷新后显示 |
 | 分类变更 | `update_categories`、`move_category`、`reorder_categories` | `submitv2`、`movesubcate`、`changelevel`、`reorder3` 已检查；人工重点检查改名后类型/图标/账本是否保留、提升/移动后的子分类结构 |
 | 分类删除与图标 | `delete_categories`、`check_category_deletion`、`list_category_icons` | 删除参数、影响数量、目标冲突与刷新有测试；人工验证转移账单与连账单删除两条独立路径及图标显示 |
