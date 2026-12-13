@@ -1,58 +1,58 @@
 # qianji-bridge
 
-自托管的钱迹 HTTP MCP 桥接服务与本地对账工具——让 AI 安全地查询、核对并在明确授权后管理钱迹账单。
+面向本机 AI 的极简单用户钱迹桥接服务与本地对账引擎——纯 TypeScript（Bun），零 Python 依赖。
 
 > [!IMPORTANT]
-> **非官方项目。** 本服务基于钱迹私有 HTTP 协议实现，可能受官方客户端或服务端变动影响。请妥善保管登录凭据、PAT 与个人账单数据。
+> **非官方项目。** 基于钱迹私有 HTTP 协议实现，可能受官方更新影响。登录凭据仅经本机环境变量读取，严禁将账号、密码、本地数据库或真实账单提交到仓库。
 
-## 整体架构
+## 架构一览
 
 ```text
-AI / MCP 客户端 ──(Streamable HTTP + PAT)──▶ qianji-bridge（Bun + SQLite + 持久回执）──▶ 钱迹云端
-微信 XLSX / 支付宝 CSV·加密 ZIP ──▶ 本地对账 CLI（Python 标准库内存解析，不上传原件）──▶ 审核授权后经 MCP 写入
+src/
+├── core/        协议与基础内核（HTTP 签名、64 位长整无损 JSON、十进制金额、Asia/Shanghai、附件直读与上传）
+├── ledger/      单用户 SQLite 同步缓存 + 幂等回执 + 指纹锁 + 写后自动回读核验
+├── statement/   纯 TS 本地账单解析（微信 XLSX / 支付宝 CSV & ZipCrypto 加密 ZIP 内存解密）+ 预对账
+├── mcp.ts       13 个高内聚 Stdio MCP 工具（供本机 AI 直接调用）
+└── cli.ts       同内核轻量本机命令行（sync / context / bills / bill / parse / reconcile）
 ```
-
-- **完整账务工具**：账单查询与分页导出、单笔／批量写入、转账／退款／报销、资产／分类／标签／预算／周期任务，以及附件图片直读与上传。
-- **多用户隔离与确定性**：独立 PAT 鉴权与账号缓存隔离；64 位长整 ID 保持原始精度，金额统一十进制核算，时区统一处理。
-- **可恢复写入链路**：写入前校验账单指纹防止覆盖，结合持久操作回执（`requestId`）避免超时或异常时盲目重发。
-- **零依赖本地对账**：`bun run reconcile` 离线解析微信 `.xlsx`、支付宝 `.csv` 与加密 `.zip`（内存解密不落盘明文），仅生成候选供审核。
 
 ## 快速开始
 
-前置要求：[Bun](https://bun.sh/) `>= 1.4.5`（使用本地对账 CLI 另需 Python 3），客户端需支持 MCP `2026-07-28` 与 Streamable HTTP。
+前置要求：[Bun](https://bun.sh/) `>= 1.4.5`。
 
 ```bash
 bun install --frozen-lockfile
-export QIANJI_MCP_ADMIN_PAT="$(openssl rand -hex 24)"
-bun run start
+
+export QIANJI_ACCOUNT="你的钱迹账号"
+export QIANJI_PASSWORD="你的钱迹密码"
+
+# 方式一：在本机 AI 客户端中挂载 Stdio MCP
+bun run mcp
+
+# 方式二：直接通过 CLI 查询或对账
+bun run cli sync
+bun run cli context --balances
+bun run cli bills --from 2026-01-01 --through 2026-01-31
 ```
 
-默认 MCP 入口为 `http://127.0.0.1:3000/mcp`。Docker 部署、环境变量、PAT 签发与微信／支付宝对账步骤见[部署与配置](docs/deployment.md#快速开始)和[本地批量对账](docs/reconciliation.md)。
+本地 SQLite 缓存与回执默认保存在 `~/.local/share/qianji-bridge/ledger.db`（可通过 `QIANJI_DB_PATH` 自定义，禁止放在 Git 目录内）。
 
 ## 文档导航
 
-| 文档 | 说明 |
+| 文档 | 内容 |
 | --- | --- |
-| [工具与能力说明](docs/features.md) | 完整工具清单、验证基线与已知限制 |
-| [部署与配置](docs/deployment.md) | 源码／Docker 启动、MCP 接入、环境变量与数据存储 |
-| [使用说明](docs/usage.md) | 查询、写入、批量操作、金额口径与同步规则 |
-| [本地批量对账](docs/reconciliation.md) | 微信 XLSX、支付宝 CSV／加密 ZIP 导入、候选匹配与批次回执 |
-| [安全说明](docs/security.md) | 凭据管理、账号隔离、登录安全与日志边界 |
-| [开发工作流](docs/development-workflow.md) | 分支规范、验证标准与 PR 协作流程 |
-| [兼容性与验收记录（归档）](docs/archive/compatibility-4.5.4.md) | 历史协议联调与验收背景（不作现行契约） |
+| [工具与 CLI 参考](docs/tools.md) | 13 个 MCP 工具、CLI 子命令与环境变量说明 |
+| [开发工作流](docs/development-workflow.md) | 分支、验证标准与 PR 协作规范 |
+| [AGENTS.md](AGENTS.md) | AI 维护时的模块边界、确定性不变量与安全红线 |
 
 ## 开发
 
-贡献或维护前请先阅读 [AGENTS.md](AGENTS.md) 与[开发工作流](docs/development-workflow.md)。
-
 ```bash
 bun install --frozen-lockfile
-bun run check                                              # 链接、Skills、隐私与类型检查
-bun run test                                               # 全部离线 Bun 单元测试
-python3 -B -m unittest discover -s test -p read_bill_test.py  # 本地账单与加密 ZIP 解析测试
-docker build -t qianji-bridge:local .
+bun run check      # 链接、Skills、隐私与 TypeScript 类型检查
+bun run test       # 全部离线 Bun 单元测试（协议、引擎、纯 TS XLSX/CSV/加密 ZIP、MCP）
 ```
 
 ## 来源与许可证
 
-基于 [fangzhengjin/qianji-mcp](https://github.com/fangzhengjin/qianji-mcp) 持续演进，相关贡献与参考见[项目来源](docs/features.md#项目来源)。遵循 [MIT License](LICENSE)。
+最初基于 [fangzhengjin/qianji-mcp](https://github.com/fangzhengjin/qianji-mcp) 演进而来，v2 起按本机单用户 AI 场景精简重构。遵循 [MIT License](LICENSE)，第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

@@ -1,6 +1,6 @@
 ---
 name: safe-refactor
-description: 在 qianji-bridge 拆分超大文件（如 qianji-service.ts、mcp-server.ts）或整理重复逻辑时使用：坚持行为不变、先锁测试再拆分、不与业务改动混做。
+description: 在 qianji-bridge 拆分复杂模块或整理重复逻辑时使用：坚持行为不变、先锁测试再拆分、不与业务改动混做。
 ---
 
 # 安全重构（Safe Refactor）

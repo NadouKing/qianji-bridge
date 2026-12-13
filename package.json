@@ -1,18 +1,17 @@
 {
   "name": "qianji-bridge",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "engines": {
     "bun": ">=1.4.5"
   },
   "scripts": {
-    "start": "bun src/http-server.ts",
-    "dev": "bun --watch src/http-server.ts",
+    "mcp": "bun src/mcp.ts",
+    "cli": "bun src/cli.ts",
     "typecheck": "bun run tsc --noEmit",
     "check": "bun scripts/check-repo.ts",
-    "test": "bun test",
-    "reconcile": "bun src/reconcile-cli.ts"
+    "test": "bun test"
   },
   "dependencies": {
     "@js-temporal/polyfill": "0.5.1",
