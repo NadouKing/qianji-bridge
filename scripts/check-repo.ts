@@ -53,7 +53,6 @@ function checkMarkdownLinks(): void {
     resolve(repoRoot, "AGENTS.md"),
     ...walkFiles(resolve(repoRoot, "docs"), (p) => p.endsWith(".md")),
     ...walkFiles(resolve(repoRoot, ".agents/skills"), (p) => p.endsWith(".md")),
-    resolve(repoRoot, "src/server-instructions.md"),
   ].filter((p) => existsSync(p));
 
   const anchorCache = new Map<string, Set<string>>();

@@ -17,7 +17,7 @@ description: 在 qianji-bridge 中排查并修复 Bug 时使用：强制先复�
 
 ## 2. 回归测试先行（Red）
 
-1. 在 `test/` 中先新增能稳定复现原问题的最小测试（TypeScript 用 `bun test`，账单解析用 `test/read_bill_test.py`）。
+1. 在 `test/` 中先新增能稳定复现原问题的最小离线测试（统一用 `bun test`）。
 2. 运行该测试并**亲眼确认它因目标 Bug 失败**；不得用过宽的 mock 掩盖真实失效路径（例如真实适配器、SQL 大小写、边界输入）。
 
 ## 3. 最小修复与边界排查（Green）
