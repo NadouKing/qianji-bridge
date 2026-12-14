@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { extname, posix } from "node:path";
-import { decimalRound } from "../core/decimal.ts";
+import { decimalRound, MAX_MONEY, toMinorUnits } from "../core/decimal.ts";
 import { AppError } from "../core/errors.ts";
-import { localDateTime } from "../core/time.ts";
+import { DEFAULT_TIME_ZONE, localDateTime } from "../core/time.ts";
 import { listZipEntries, MAX_STATEMENT_BYTES, readZipEntry } from "./zip.ts";
 
 export interface StatementRecord {
@@ -57,17 +57,10 @@ export function parseStatementBytes(
     throw new AppError("FILE_TOO_LARGE", "账单文件超过 64 MiB 限制");
   }
   const ext = extension.toLowerCase();
-  let tables: TableRow[][];
-  if (ext === ".csv") {
-    tables = [parseCsvRows(bytes)];
-  } else if (ext === ".xlsx") {
-    tables = parseXlsxTables(bytes);
-  } else if (ext === ".zip") {
-    tables = parseZipTables(bytes, password);
-  } else {
-    throw new AppError("UNSUPPORTED_STATEMENT_FORMAT", "仅支持 .xlsx、.csv 与 .zip 账单文件");
-  }
-  return extractRecords(tables);
+  if (ext === ".csv") return extractRecords([parseCsvRows(bytes)], false);
+  if (ext === ".xlsx") return extractRecords(parseXlsxTables(bytes), true);
+  if (ext === ".zip") return parseZipStatement(bytes, password);
+  throw new AppError("UNSUPPORTED_STATEMENT_FORMAT", "仅支持 .xlsx、.csv 与 .zip 账单文件");
 }
 
 function resolveZipPassword(options: { password?: string; passwordEnv?: string }): string | undefined {
@@ -83,7 +76,7 @@ function resolveZipPassword(options: { password?: string; passwordEnv?: string }
   return process.env.BILL_ZIP_PASSWORD || undefined;
 }
 
-function parseZipTables(bytes: Uint8Array, password?: string): TableRow[][] {
+function parseZipStatement(bytes: Uint8Array, password?: string): ParsedStatement {
   const entries = listZipEntries(bytes).filter((entry) => {
     if (entry.isDir) return false;
     const normalized = entry.name.replaceAll("\\", "/");
@@ -98,7 +91,7 @@ function parseZipTables(bytes: Uint8Array, password?: string): TableRow[][] {
   const member = entries[0]!;
   const inner = readZipEntry(bytes, member, { password, budget: { bytes: 0 } });
   const ext = posix.extname(member.name.replaceAll("\\", "/")).toLowerCase();
-  return ext === ".csv" ? [parseCsvRows(inner)] : parseXlsxTables(inner);
+  return parseStatementBytes(inner, ext);
 }
 
 /** 支持 UTF-8 / GB18030、引号内逗号与换行的 RFC 4180 CSV 解析器。 */
@@ -115,6 +108,7 @@ function parseCsvRows(bytes: Uint8Array): TableRow[] {
   let row: string[] = [];
   let field = "";
   let inQuotes = false;
+  let closed = false;
   let rowNum = 1;
 
   for (let i = 0; i < text.length; i++) {
@@ -126,25 +120,31 @@ function parseCsvRows(bytes: Uint8Array): TableRow[] {
           i++;
         } else {
           inQuotes = false;
+          closed = true;
         }
       } else {
         field += ch;
       }
     } else if (ch === '"') {
+      if (field || closed) throw new AppError("INVALID_CSV", `第 ${rowNum} 行引号位置无效`);
       inQuotes = true;
     } else if (ch === ",") {
       row.push(field);
       field = "";
+      closed = false;
     } else if (ch === "\r" || ch === "\n") {
       if (ch === "\r" && text[i + 1] === "\n") i++;
       row.push(field);
       rows.push([rowNum++, row]);
       row = [];
       field = "";
+      closed = false;
     } else {
+      if (closed && !/\s/.test(ch)) throw new AppError("INVALID_CSV", `第 ${rowNum} 行引号后缺少分隔符`);
       field += ch;
     }
   }
+  if (inQuotes) throw new AppError("INVALID_CSV", `第 ${rowNum} 行引号未闭合`);
   if (field.length > 0 || row.length > 0) {
     row.push(field);
     rows.push([rowNum++, row]);
@@ -274,42 +274,54 @@ function cleanCell(value: string): string {
   return value.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim().replace(/^\ufeff/, "");
 }
 
-function parseDateSeconds(text: string): number | null {
-  if (/^\d{5}(?:\.\d+)?$/.test(text)) {
-    // Excel 序列日期按 Asia/Shanghai (+08:00) 解析。
-    const days = Number(text);
-    const utcMs = Date.UTC(1899, 11, 30) + Math.round(days * 86_400_000);
-    return Math.floor(utcMs / 1000) - 8 * 3600;
+function parseDateSeconds(text: string, excel: boolean): number | null {
+  try {
+    let dt: Temporal.PlainDateTime;
+    if (excel && /^\d{5}(?:\.\d+)?$/.test(text)) {
+      // Excel 序列值表示本地墙上时间，按毫秒消除表格浮点误差。
+      dt = Temporal.PlainDateTime.from("1899-12-30T00:00").add({ milliseconds: Math.round(Number(text) * 86_400_000) });
+    } else {
+      const m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(text);
+      if (!m) return null;
+      dt = Temporal.PlainDateTime.from({
+        year: Number(m[1]), month: Number(m[2]), day: Number(m[3]),
+        hour: Number(m[4]), minute: Number(m[5]), second: Number(m[6] ?? 0),
+      }, { overflow: "reject" });
+    }
+    return Math.floor(dt.toZonedDateTime(DEFAULT_TIME_ZONE, { disambiguation: "reject" }).epochMilliseconds / 1000);
+  } catch (error) {
+    if (error instanceof RangeError) return null;
+    throw error;
   }
-  const m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(text);
-  if (!m) return null;
-  const year = Number(m[1]), month = Number(m[2]), day = Number(m[3]);
-  const hour = Number(m[4] ?? 0), minute = Number(m[5] ?? 0), second = Number(m[6] ?? 0);
-  const utcMs = Date.UTC(year, month - 1, day, hour - 8, minute, second);
-  return Math.floor(utcMs / 1000);
 }
 
-function parseAmountMinor(text: string, rowNum: number): number {
-  const cleaned = text.replace(/[¥￥,\s]/g, "");
+function parseAmountMinor(text: string, rowNum: number, excel: boolean): number {
+  const cleaned = text.replace(/^[¥￥]\s*/, "");
   if (!cleaned) throw new AppError("INVALID_STATEMENT_AMOUNT", `第 ${rowNum} 行金额为空`);
-  const num = Number(cleaned);
-  if (!Number.isFinite(num) || num < 0) {
+  const format = /^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.(\d+))?$/.exec(cleaned);
+  const num = Number(cleaned.replaceAll(",", ""));
+  if (!format || !Number.isFinite(num) || num > MAX_MONEY) {
     throw new AppError("INVALID_STATEMENT_AMOUNT", `第 ${rowNum} 行金额无效`);
   }
-  const cents = num * 100;
-  const nearest = Math.round(cents);
-  if (Math.abs(cents - nearest) > 1e-6) {
+  const minor = toMinorUnits(num);
+  if (/[1-9]/.test(format[1]?.slice(2) ?? "") && (!excel || Math.abs(num * 100 - minor) > 1e-6)) {
     throw new AppError("INVALID_STATEMENT_AMOUNT", `第 ${rowNum} 行金额精度超过分`);
   }
-  return nearest;
+  return minor;
 }
 
-function extractRecords(tables: TableRow[][]): ParsedStatement {
+function extractRecords(tables: TableRow[][], excel: boolean): ParsedStatement {
   const candidates: Array<{ source: "wechat" | "alipay"; header: string[]; rows: TableRow[] }> = [];
   for (const rows of tables) {
     for (let i = 0; i < rows.length; i++) {
       const header = rows[i]![1].map(cleanCell);
       if (header.includes("交易时间") && header.includes("交易对方") && header.includes("收/支")) {
+        const columns = header.filter(Boolean);
+        if (new Set(columns).size !== columns.length ||
+            columns.filter(c => ["金额", "金额(元)", "金额（元）"].includes(c)).length !== 1 ||
+            columns.filter(c => ["交易订单号", "交易单号"].includes(c)).length > 1) {
+          throw new AppError("INVALID_STATEMENT_HEADER", "账单表头存在重复或不明确的字段");
+        }
         const source: "wechat" | "alipay" = header.includes("交易订单号") ? "alipay" : "wechat";
         const idCol = source === "alipay" ? "交易订单号" : "交易单号";
         if (!header.includes(idCol)) {
@@ -334,16 +346,21 @@ function extractRecords(tables: TableRow[][]): ParsedStatement {
       data[header[i]!] = cleanCell(rawValues[i] ?? "");
     }
     const dateText = data["交易时间"] ?? "";
-    const time = dateText ? parseDateSeconds(dateText) : null;
-    const orderId = data["交易订单号"] ?? data["交易单号"] ?? "";
+    const time = dateText ? parseDateSeconds(dateText, excel) : null;
+    const rawId = data["交易订单号"] ?? data["交易单号"] ?? "";
+    const orderId = /^(?:[-/—]+|无|N\/A)$/i.test(rawId) ? "" : rawId;
+    const amountText = data["金额"] ?? data["金额(元)"] ?? data["金额（元）"] ?? "";
     if (time === null) {
-      if (/^\d+$/.test(orderId)) {
+      // 忽略空行和仅有说明文字的页脚；交易证据不依赖订单号格式。
+      if (orderId || amountText || data["收/支"] || data["交易对方"] || data["交易状态"] || data["当前状态"]) {
         throw new AppError("INVALID_STATEMENT_DATE", `第 ${rowNum} 行交易时间无效`);
       }
       continue;
     }
-    const amountText = data["金额"] ?? data["金额(元)"] ?? data["金额（元）"] ?? "";
-    const amountMinor = parseAmountMinor(amountText, rowNum);
+    if (!excel && rawValues.slice(header.length).some(v => cleanCell(v))) {
+      throw new AppError("INVALID_CSV", `第 ${rowNum} 行存在多余字段，请检查逗号和引号`);
+    }
+    const amountMinor = parseAmountMinor(amountText, rowNum, excel);
     const base = {
       source,
       orderId,
@@ -360,7 +377,7 @@ function extractRecords(tables: TableRow[][]): ParsedStatement {
     };
     const identityHash = createHash("sha256").update(JSON.stringify(base)).digest("hex");
     const id = `${source}:${orderId || identityHash}`;
-    if (seen.has(id)) {
+    if (orderId && seen.has(id)) {
       throw new AppError("DUPLICATE_STATEMENT_RECORD", `第 ${rowNum} 行存在重复交易记录`);
     }
     seen.add(id);

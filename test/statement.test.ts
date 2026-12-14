@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PublicBill } from "../src/ledger/mapper.ts";
+import { mergeStatements } from "../src/statement/import.ts";
 import { parseStatementBytes, parseStatementFile } from "../src/statement/parser.ts";
 import { reconcileRecords } from "../src/statement/reconcile.ts";
 import { buildTestZip } from "../src/statement/zip.ts";
@@ -17,7 +18,7 @@ function sampleAlipayCsv(extraRow = ""): string {
   ].filter(Boolean).join("\r\n");
 }
 
-function sampleWechatXlsx(): Uint8Array {
+function sampleWechatXlsx(dateCell = '<c t="s"><v>8</v></c>'): Uint8Array {
   const shared = [
     "交易时间", "交易对方", "收/支", "金额(元)", "交易单号", "支付方式", "当前状态", "商品",
     "2026/1/2 8:00:00", "测试商户", "支出", "wx-order-1", "建行信用卡(1234)", "支付成功",
@@ -32,7 +33,7 @@ function sampleWechatXlsx(): Uint8Array {
   const sheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>`
     + `<row>` + [0, 1, 2, 3, 4, 5, 6, 7].map((i) => `<c t="s"><v>${i}</v></c>`).join("") + `</row>`
     + `<row>`
-    + `<c t="s"><v>8</v></c><c t="s"><v>9</v></c><c t="s"><v>10</v></c>`
+    + dateCell + `<c t="s"><v>9</v></c><c t="s"><v>10</v></c>`
     + `<c><v>19.989999999999998</v></c>`
     + `<c t="s"><v>11</v></c><c t="s"><v>12</v></c><c t="s"><v>13</v></c><c t="s"/>`
     + `</row></sheetData></worksheet>`;
@@ -105,7 +106,7 @@ describe("pure-TS statement parser and reconciler", () => {
     }
   });
 
-  test("reconciler matches single + cross-channel aggregates and groups remaining drafts", () => {
+  test("reconciler matches existing aggregates and keeps uncovered items separate", () => {
     const csv = [
       "交易时间,交易分类,交易对方,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号",
       "2026-01-05 10:00:00,超市,示例超市,矿泉水,支出,4.50,示例信用卡(1234),交易成功,o1",
@@ -130,9 +131,10 @@ describe("pure-TS statement parser and reconciler", () => {
     assert.equal(summary.matched[0]!.matchType, "aggregate");
     assert.equal(summary.matched[0]!.amount, 9.4);
     assert.equal(summary.unmatchedCount, 2);
-    assert.equal(summary.suggestedGroups.length, 1);
-    assert.equal(summary.suggestedGroups[0]!.merchant, "示例餐厅");
-    assert.equal(summary.suggestedGroups[0]!.totalAmount, 45);
+    assert.deepEqual(summary.unmatched.map(r => r.recordId), ["alipay:o3", "alipay:o4"]);
+    assert.ok(summary.unmatched.every(r => r.merchant === "示例餐厅"));
+    assert.equal(parsed.records.filter(r => summary.unmatched.some(u => u.recordId === r.id))
+      .reduce((sum, row) => sum + row.amountMinor, 0), 4500);
     assert.equal(summary.needsReviewCount, 1);
     assert.equal(summary.excludedCount, 1);
   });
@@ -157,12 +159,24 @@ describe("reconciliation evidence", () => {
     assert.equal(reconcileRecords([{ ...a, merchant: "" }], [bill], { accounts }).needsReviewCount, 1);
   });
 
+  test("weak aggregate matches are reviewed without blocking a unique exact match", () => {
+    const weak = { ...bill, id: "5", money: 8, remark: "测试超市（分店）" };
+    const disputed = reconcileRecords([a, b], [weak], { accounts });
+    assert.equal(disputed.unmatchedCount, 0);
+    assert.deepEqual(disputed.needsReview.map(x => x.candidateBillIds), [["5"], ["5"]]);
+    const exact = { ...weak, id: "6", remark: a.merchant };
+    assert.equal(reconcileRecords([a, b], [weak, exact], { accounts }).matched[0]?.billId, "6");
+    for (const outside of [{ ...weak, time: weak.time - 3 * 86400 }, { ...weak, assetId: "other" }]) {
+      assert.equal(reconcileRecords([a, b], [outside], { accounts }).unmatchedCount, 2);
+    }
+  });
+
   test("unknown and conflicting cards cannot be grouped or matched", () => {
     for (const hints of [[], [...accounts, { contains: "卡", assetId: "20" }]]) {
       for (const bills of [[], [{ ...bill, money: 8 }]]) {
         const result = reconcileRecords([a, b], bills, { accounts: hints });
         assert.equal(result.needsReviewCount, 2);
-        assert.equal(result.suggestedGroups.length, 0);
+        assert.equal(result.unmatched.length, 0);
       }
     }
     const result = reconcileRecords([a, b], [{ ...bill, money: 9, discount: 1 }], { accounts });
@@ -208,10 +222,10 @@ describe("reconciliation evidence", () => {
         ...bill, id: String(j), time: a.time + draw(10) * 86400, money: 2 + draw(16), discount: 1, remark: "店" + draw(5),
       }));
       const result = reconcileRecords(records, bills, { accounts });
-      const ids = [...result.matched.flatMap(m => m.recordIds), ...result.suggestedGroups.flatMap(g => g.recordIds),
-        ...result.needsReview.map(r => r.recordId)];
+      const ids = [...result.matched.flatMap(m => m.recordIds), ...result.unmatched.map(u => u.recordId),
+        ...result.needsReview.map(r => r.recordId), ...result.excluded.map(r => r.recordId)];
       assert.deepEqual(ids.sort(), records.map(r => r.id).sort());
-      assert.equal(result.matchedCount + result.unmatchedCount + result.needsReviewCount, records.length);
+      assert.equal(result.matchedCount + result.unmatchedCount + result.needsReviewCount + result.excludedCount, records.length);
       assert.equal(new Set(result.matched.map(m => m.billId)).size, result.matched.length);
       // 小样本穷举所有连续组合，与索引算法的双向唯一结果逐一对照。
       const claims: { billId: string; recordIds: string[] }[] = [];
@@ -231,6 +245,130 @@ describe("reconciliation evidence", () => {
         (x.billId === y.billId || x.recordIds.some(id => y.recordIds.includes(id)))));
       assert.deepEqual(result.matched.map(({ billId, recordIds }) => ({ billId, recordIds }))
         .sort((x, y) => Number(x.billId) - Number(y.billId)), isolated);
+    }
+  });
+});
+
+describe("statement coverage", () => {
+  const csv = (extra: string) => parseStatementBytes(new TextEncoder().encode(sampleAlipayCsv(extra)), ".csv");
+  const accounts = [{ contains: "1234", assetId: "10" }];
+  const parse = (s: string) => parseStatementBytes(new TextEncoder().encode(s), ".csv");
+
+  test("unterminated quoted fields cannot swallow later transactions", () => {
+    const broken = sampleAlipayCsv('2026-01-02 11:11,消费,甲店,面包,支出,3,卡A,交易成功,"坏行\n' +
+      '2026-01-02 11:12,消费,乙店,早餐,支出,4,卡A,交易成功,o3');
+    assert.throws(() => parse(broken), { code: "INVALID_CSV" });
+    assert.throws(() => parse(broken + '"extra'), { code: "INVALID_CSV" });
+  });
+
+  test("duplicate or ambiguous headers cannot silently replace amounts", () => {
+    for (const name of ["金额", "金额(元)", "金额（元）"]) {
+      const dup = sampleAlipayCsv().replace("金额,", "金额," + name + ",").replace("3.21,", "3.21,500,");
+      assert.throws(() => parse(dup), { code: "INVALID_STATEMENT_HEADER" });
+    }
+  });
+
+  test("text dates require a time and Excel serial dates are restricted to spreadsheets", () => {
+    for (const date of ["2026-01-02", "12345", "46024.5"]) {
+      const data = sampleAlipayCsv().replace("2026-01-02 08:00:00", date);
+      assert.throws(() => parse(data), { code: "INVALID_STATEMENT_DATE" });
+      const zip = buildTestZip([{ name: "file.csv", data: new TextEncoder().encode(data) }]);
+      assert.throws(() => parseStatementBytes(zip, ".zip"), { code: "INVALID_STATEMENT_DATE" });
+    }
+    const xlsx = sampleWechatXlsx("<c><v>46024.5</v></c>");
+    assert.equal(parseStatementBytes(xlsx, ".xlsx").records[0]!.dateTime, "2026-01-02 12:00:00");
+  });
+
+  test("only decimal amounts and correctly grouped thousands are accepted", () => {
+    for (const amount of ['"1,23"', '1 2.00', '0xA', '9e30', '10000000000.00', '1.000000001', '5¥7']) {
+      assert.throws(() => parse(sampleAlipayCsv().replace("3.21", amount)), { code: "INVALID_STATEMENT_AMOUNT" });
+    }
+    assert.throws(() => parse(sampleAlipayCsv().replace("3.21", "1,23")), { code: "INVALID_CSV" });
+    const good = parse(sampleAlipayCsv().replace("3.21", '"￥ 1,234,567.80"'));
+    assert.equal(good.records[0]!.amountMinor, 123456780);
+  });
+
+  test("deduplicates only identical orders within a channel and records each occurrence", () => {
+    const a = csv("");
+    const shifted = { ...a, records: [{ ...a.records[0]!, sourceRow: 40 }] };
+    const wx = parseStatementBytes(sampleWechatXlsx(), ".xlsx");
+    const combined = mergeStatements([a, shifted, wx]);
+    assert.equal(combined.inputCount, 3);
+    assert.equal(combined.records.length, 2);
+    assert.equal(combined.duplicateCount, 1);
+    assert.deepEqual(combined.duplicates, [{ recordId: "alipay:order-001", fileIndex: 2, sourceRow: 40 }]);
+    assert.deepEqual(JSON.parse(JSON.stringify(combined)), combined);
+    const outside = mergeStatements([a, shifted], { startTime: a.records[0]!.time + 1 });
+    assert.equal(outside.outOfRangeCount, 2);
+    assert.equal(outside.duplicateCount + outside.conflictCount + outside.records.length, 0);
+  });
+
+  test("conflicting orders are review-only even if one version is closed or outside scope", () => {
+    const a = csv("");
+    const row = a.records[0]!;
+    for (const change of [{ status: "交易关闭" }, { amount: 4, amountMinor: 400 }, { time: row.time - 1 }]) {
+      const b = { ...a, records: [{ ...row, ...change }] };
+      for (const files of [[a, b], [b, a]]) {
+        const m = mergeStatements(files, { startTime: row.time });
+        assert.equal(m.inputCount, m.records.length + m.conflictRows + m.duplicateCount + m.outOfRangeCount);
+        assert.equal(m.conflictCount, 1);
+        assert.equal(m.records[0]!.time, row.time);
+        assert.equal(m.records[0]!.variants?.length, 1);
+        const result = reconcileRecords(m.records, [], { accounts });
+        assert.equal(result.needsReview[0]?.reason, "order_conflict");
+        assert.equal(result.matchedCount + result.excludedCount + result.unmatchedCount, 0);
+      }
+    }
+  });
+
+  test("matching details without a trustworthy order number cannot prove duplication", () => {
+    const row = "2026-01-05 08:00:00,消费,甲店,早餐,支出,2.00,示例卡(1234),交易成功,";
+    const merged = mergeStatements([csv(row + "\n" + row + "/"), csv(row + "-")]);
+    assert.equal(merged.duplicateCount, 1); // 两份导出中仅原有 order-001 可安全去重
+    assert.equal(merged.conflictRows, 2);
+    assert.equal(merged.records[1]?.variants?.length, 2);
+    const summary = reconcileRecords(merged.records, [], { accounts });
+    assert.equal(summary.needsReview[0]?.reason, "ambiguous_identity");
+    assert.equal(summary.unmatchedCount, 1);
+  });
+
+  test("never drops rows with malformed dates regardless of order ID format", () => {
+    for (const id of ["abc-1", "", "123"]) {
+      for (const date of ["", "时间错误", "2026-02-29 08:00:00", "2026-01-02 24:00:00"]) {
+        assert.throws(() => csv(`${date},消费,测试商户,早餐,支出,1.00,卡A,交易成功,${id}`), {
+          code: "INVALID_STATEMENT_DATE", message: /第 4 行/,
+        });
+      }
+    }
+    assert.equal(csv("\r\n,,,,,,,,\r\n共一笔记录\r\n本文件仅供核对使用").recordCount, 1);
+  });
+
+  test("does not normalize impossible calendar dates into a different month", () => {
+    assert.throws(() => csv("2026-02-30 22:30:00,消费,测试商户,早餐,支出,1.00,卡A,交易成功,123"),
+      { code: "INVALID_STATEMENT_DATE" });
+  });
+
+  test("suggests individual records before classification and traces exclusions", () => {
+    const parsed = csv("2026-01-02 10:00:00,消费,测试超市,汽水,支出,5.00,建行信用卡(1234),交易成功,o2");
+    const excluded = { ...parsed.records[0]!, id: "closed", status: "交易关闭" };
+    const result = reconcileRecords([...parsed.records, excluded], [], { accounts: [{ contains: "1234", assetId: "10" }] });
+    assert.ok(!("suggestedGroups" in result));
+    assert.deepEqual(result.unmatched.map(x => x.recordId).sort(), parsed.records.map(r => r.id).sort());
+    assert.deepEqual(result.excluded, [{ recordId: "closed", reason: "closed_or_failed" }]);
+  });
+
+  test("only unambiguous successful charges can proceed to expense classification", () => {
+    const row = csv("").records[0]!;
+    for (const status of ["", "未完成支付", "未支付", "等待付款", "处理中", "支付中", "未支付成功", "退款失败", "未知"]) {
+      const r = reconcileRecords([{ ...row, status }], [], { accounts });
+      assert.equal(r.needsReviewCount, 1, status);
+      assert.equal(r.unmatchedCount + r.matchedCount + r.excludedCount, 0);
+    }
+    for (const status of ["交易成功", "支付成功", "付款成功", "扣款成功"]) {
+      assert.equal(reconcileRecords([{ ...row, status }], [], { accounts }).unmatchedCount, 1);
+    }
+    for (const status of ["交易关闭", "支付失败", "已撤回"]) {
+      assert.equal(reconcileRecords([{ ...row, status }], [], { accounts }).excludedCount, 1);
     }
   });
 });

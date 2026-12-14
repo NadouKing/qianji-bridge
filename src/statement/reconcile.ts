@@ -1,7 +1,7 @@
 import { AppError } from "../core/errors.ts";
-import { decimalRound, decimalSubtract, toMinorUnits } from "../core/decimal.ts";
-import { localDateTime } from "../core/time.ts";
+import { decimalSubtract, toMinorUnits } from "../core/decimal.ts";
 import type { PublicBill } from "../ledger/mapper.ts";
+import type { ImportConflict } from "./import.ts";
 import type { StatementRecord } from "./parser.ts";
 
 export interface AccountHint {
@@ -33,16 +33,8 @@ export interface ReconcileSummary {
     amount: number;
     billRemark: string;
   }>;
-  suggestedGroups: Array<{
-    merchant: string;
-    assetId: string | null;
-    recordCount: number;
-    totalAmount: number;
-    lastTime: number;
-    lastDateTime: string;
-    recordIds: string[];
-    items: string[];
-  }>;
+  unmatched: Array<{ recordId: string; merchant: string; assetId: string; reason: "no_match" }>;
+  excluded: Array<{ recordId: string; reason: "zero_amount" | "closed_or_failed" }>;
   needsReview: Array<{
     recordId: string;
     candidateBillIds?: string[];
@@ -58,12 +50,13 @@ export interface ReconcileSummary {
   excludedCountByReason: Record<string, number>;
 }
 
-const EXCLUDED_STATUS = /(交易关闭|已关闭|已撤回|失败|未支付)/;
+const EXCLUDED_STATUS = /^(交易关闭|已关闭|已撤回|交易失败|支付失败|付款失败|扣款失败|失败|已取消|订单已取消)$/;
+const SUCCESS_STATUS = /^(交易成功|支付成功|付款成功|扣款成功)$/;
 const REVIEW_KEYWORDS = /(退款|退回|报销|红包|转账|基金|理财|余额宝|零钱通|还款|充值)/;
 
-/** 将解析后的微信/支付宝流水与钱迹账单做只读预匹配，并按同备注+同卡预归组。 */
+/** 合计仅用于核对已有账单。未匹配的流水留给调用方逐笔分类。 */
 export function reconcileRecords(
-  records: StatementRecord[],
+  records: Array<StatementRecord & { conflict?: ImportConflict }>,
   bills: PublicBill[],
   hints: ReconcileHints = {},
 ): ReconcileSummary {
@@ -74,7 +67,8 @@ export function reconcileRecords(
 
   const matched: ReconcileSummary["matched"] = [];
   const needsReview: ReconcileSummary["needsReview"] = [];
-  const suggestedGroups: ReconcileSummary["suggestedGroups"] = [];
+  const unmatched: ReconcileSummary["unmatched"] = [];
+  const excluded: ReconcileSummary["excluded"] = [];
   const excludedCountByReason: Record<string, number> = {};
   const review = (r: StatementRecord, reason: string, candidateBillIds?: string[]) => {
     needsReview.push({
@@ -89,8 +83,13 @@ export function reconcileRecords(
   for (const record of records) {
     if (seen.has(record.id)) throw new AppError("DUPLICATE_STATEMENT_RECORD", "多个文件存在重复交易记录");
     seen.add(record.id);
+    if (record.conflict) {
+      review(record, record.conflict);
+      continue;
+    }
     if (EXCLUDED_STATUS.test(record.status) || record.amountMinor === 0) {
       const reason = record.amountMinor === 0 ? "zero_amount" : "closed_or_failed";
+      excluded.push({ recordId: record.id, reason });
       excludedCountByReason[reason] = (excludedCountByReason[reason] ?? 0) + 1;
       continue;
     }
@@ -100,6 +99,10 @@ export function reconcileRecords(
     }
     if (REVIEW_KEYWORDS.test(`${record.kind} ${record.status} ${record.merchant} ${record.item}`)) {
       review(record, "special_transaction");
+      continue;
+    }
+    if (!SUCCESS_STATUS.test(record.status)) {
+      review(record, "unconfirmed_status");
       continue;
     }
     const cards = new Set(accounts.filter(a => a.contains.trim() && record.paymentMethod.includes(a.contains))
@@ -153,7 +156,7 @@ export function reconcileRecords(
     type Claim = { candidates: PublicBill[]; start: number; end: number; ambiguous: boolean };
     const byAmount = new Map<number, Claim>();
     const byRow = new Map<number, Claim>();
-    const weak = new Map<number, PublicBill[]>();
+    const weak = new Map<number, Set<string>>();
     for (let end = 0; index && end < rows.length; end++) {
       let sum = 0;
       const time = rows[end]!.time;
@@ -164,7 +167,18 @@ export function reconcileRecords(
         if (!bucket) continue;
         const candidates = nearby(bucket.merchants.get(merchant) ?? [], time);
         if (!candidates.length) {
-          if (start === end) weak.set(end, nearby(bucket.all, time));
+          // 同卡同净额但备注不同的已有合计也需核实。弱证据不抢占精确匹配。
+          const other = nearby(bucket.all, time);
+          if (!other.length) continue;
+          for (let i = start; i <= end; i++) {
+            const ids = weak.get(i) ?? new Set<string>();
+            if (ids.size >= 5) continue;
+            for (const bill of other) {
+              ids.add(bill.id);
+              if (ids.size === 5) break;
+            }
+            weak.set(i, ids);
+          }
           continue;
         }
         const claim = { candidates, start, end, ambiguous: candidates.length > 1 };
@@ -181,13 +195,12 @@ export function reconcileRecords(
         }
       }
     }
-    const draft: StatementRecord[] = [];
     rows.forEach((row, i) => {
       const claim = byRow.get(i);
       if (!claim) {
         const other = weak.get(i);
-        if (other?.length) review(row, "remark_mismatch", other.map(b => b.id));
-        else draft.push(row);
+        if (other) review(row, "remark_mismatch", [...other]);
+        else unmatched.push({ recordId: row.id, merchant, assetId, reason: "no_match" });
       } else if (claim.ambiguous) {
         review(row, "ambiguous_match", claim.candidates.map(b => b.id));
       } else if (i === claim.start) {
@@ -200,28 +213,15 @@ export function reconcileRecords(
         });
       }
     });
-
-    const last = draft.at(-1);
-    if (last) {
-      suggestedGroups.push({
-        merchant, assetId, recordCount: draft.length,
-        totalAmount: decimalRound(draft.reduce((s, r) => s + r.amountMinor, 0) / 100, 2),
-        lastTime: last.time, lastDateTime: localDateTime(last.time),
-        recordIds: draft.map(r => r.id),
-        items: [...new Set(draft.map(r => r.item).filter(Boolean))].slice(0, 5),
-      });
-    }
   }
-  suggestedGroups.sort((a, b) => b.lastTime - a.lastTime);
-  const unmatchedCount = suggestedGroups.reduce((n, group) => n + group.recordCount, 0);
-  const excludedCount = Object.values(excludedCountByReason).reduce((s, n) => s + n, 0);
   return {
     matchedCount: matched.reduce((s, m) => s + m.recordIds.length, 0),
-    unmatchedCount,
+    unmatchedCount: unmatched.length,
     needsReviewCount: needsReview.length,
-    excludedCount,
+    excludedCount: excluded.length,
     matched,
-    suggestedGroups,
+    unmatched,
+    excluded,
     needsReview,
     excludedCountByReason,
   };
