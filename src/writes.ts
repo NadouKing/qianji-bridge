@@ -19,7 +19,8 @@ const transfer = z.strictObject({
   ...common, ...flags, fee: adjustment, fromAssetId: id, targetAssetId: id, creditRepayment: z.boolean().optional(),
 });
 const nonempty = (patch: object) => Object.keys(patch).length > 0;
-const request = { requestId: text };
+// 清单请求 ID 仅供 apply 使用，避免与直接写入的回执混淆。
+const request = { requestId: text.regex(/^(?!statement-[a-f0-9]{64}$)/) };
 const guard = {
   ...request,
   expectedBills: z.array(z.strictObject({ billId: id, hash: z.string().regex(/^[a-f0-9]{64}$/) })).min(1),

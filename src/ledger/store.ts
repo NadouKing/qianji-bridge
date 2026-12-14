@@ -2,6 +2,7 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { Database } from "bun:sqlite";
 import { AppError } from "../core/errors.ts";
+import { fingerprint } from "../core/fingerprint.ts";
 
 export interface StoredSession {
   uid: string;
@@ -94,6 +95,12 @@ export class LedgerStore {
         raw_json TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_bills_book_time ON bills (bookid, time DESC);
+      CREATE TABLE IF NOT EXISTS statement_snapshots (
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL, data TEXT NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS statement_claims (
+        source_hash TEXT PRIMARY KEY, request_id TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS receipts (
         request_id TEXT PRIMARY KEY,
         tool TEXT NOT NULL,
@@ -260,6 +267,28 @@ export class LedgerStore {
     else this.db.exec("DELETE FROM catalog");
   }
 
+  saveSnapshot(kind: "review" | "plan", value: object) {
+    const data = JSON.stringify(value);
+    const id = fingerprint({ kind, data });
+    this.db.query("INSERT OR IGNORE INTO statement_snapshots VALUES (?, ?, ?, unixepoch())").run(id, kind, data);
+    return id;
+  }
+
+  recentSnapshots() {
+    return this.db.query<{ id: string; kind: string; createdAt: number }, []>(
+      "SELECT id, kind, created_at AS createdAt FROM statement_snapshots ORDER BY rowid DESC LIMIT 30",
+    ).all();
+  }
+
+  getSnapshot(id: string, kind?: "review" | "plan") {
+    const row = this.db.query<{ data: string; kind: string }, [string]>(
+      "SELECT kind, data FROM statement_snapshots WHERE id = ?",
+    ).get(id);
+    if (!row || (kind && kind !== row.kind)) throw new AppError("SNAPSHOT_NOT_FOUND", "找不到指定的清单或方案");
+    if (id !== fingerprint(row)) throw new AppError("INVALID_SNAPSHOT", "清单内容已变，请重新核对");
+    return { kind: row.kind, data: JSON.parse(row.data) as unknown };
+  }
+
   getReceipt(requestId: string): OperationReceipt | null {
     const row = this.db.query<{
       request_id: string; tool: string; args_hash: string; state: ReceiptState;
@@ -278,15 +307,26 @@ export class LedgerStore {
   }
 
   /** SQLite 主键同时约束并发调用和分开的 CLI 进程。只有待确认的同一操作能再次占位。 */
-  claimReceipt(requestId: string, tool: string, argsHash: string, now: number, resume: boolean): boolean {
-    const result = this.db.query(`
+  claimReceipt(requestId: string, tool: string, argsHash: string, now: number, resume: boolean, sources: string[] = []): boolean {
+    const claim = this.db.query(`
       INSERT INTO receipts (request_id, tool, args_hash, state, updated_at)
       VALUES (?, ?, ?, 'pending', ?)
       ON CONFLICT(request_id) DO UPDATE SET
         state = 'pending', error_json = NULL, updated_at = excluded.updated_at
       WHERE ? AND state = 'awaitingConfirmation' AND tool = excluded.tool AND args_hash = excluded.args_hash
-    `).run(requestId, tool, argsHash, now, Number(resume));
-    return result.changes === 1;
+    `);
+    return this.db.transaction(() => {
+      if (!claim.run(requestId, tool, argsHash, now, Number(resume)).changes) return false;
+      if (sources.length) {
+        const reserve = this.db.query("INSERT OR IGNORE INTO statement_claims VALUES (?, ?)");
+        for (const source of sources) {
+          if (!reserve.run(fingerprint(source), requestId).changes) {
+            throw new AppError("SOURCE_ALREADY_CLAIMED", "该流水已有执行记录，请核实原方案和回执");
+          }
+        }
+      }
+      return true;
+    })();
   }
 
   finishReceipt(requestId: string, state: Exclude<ReceiptState, "pending">, payload: unknown, now: number): void {
