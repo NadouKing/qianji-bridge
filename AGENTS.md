@@ -1,6 +1,6 @@
 # qianji-bridge 开发导航
 
-本仓库（公开）是纯 TypeScript / Bun 实现的**单用户本机钱迹 AI 桥接工具**，提供 Stdio MCP、轻量 CLI 及零依赖本地账单解析（微信 `.xlsx`、支付宝 `.csv` 与加密 `.zip`）。个人记账习惯由兄弟私有仓库 `bookkeeping-habits` 维护。
+本仓库（公开）是纯 TypeScript / Bun 实现的**单用户本机钱迹 AI 桥接工具**，提供桌面 Agent 直接调用的 CLI 及本地账单解析（微信 `.xlsx`、支付宝 `.csv` 与加密 `.zip`）。个人记账习惯由兄弟私有仓库 `bookkeeping-habits` 维护。
 
 ## 常用验证命令
 
@@ -16,7 +16,7 @@ git diff --check     # 空白与冲突标记检查
 - `src/core/`：钱迹协议与确定性基础件（`protocol.ts`、`attachments.ts`、`ids.ts`、`decimal.ts`、`time.ts`、`fingerprint.ts`、`errors.ts`）。零业务状态、零数据库依赖。
 - `src/ledger/`：单用户 SQLite 存储（`store.ts`）、模型映射（`mapper.ts`）与账务引擎（`engine.ts`）。所有写入自带幂等回执（`requestId`）、防覆盖指纹锁（`expectedBills`）与写后同步回读核验。
 - `src/statement/`：纯 TS 账单解析（`zip.ts` 内存解密 ZipCrypto、`parser.ts` 解析 XLSX/CSV/ZIP）与只读预对账（`reconcile.ts`）。
-- `src/mcp.ts` / `src/cli.ts`：面向本机 AI 的薄交互层，共用同一套 `LedgerEngine`。
+- 桌面 Agent 从 `src/cli.ts` 进入。授权写入只接收标准输入 JSON，`src/writes.ts` 定义参数、操作分发及指纹覆盖检查。
 - **确定性约束**：
   - 64 位长整业务 ID 必须经 `parseQianjiJson` / `JSON.rawJSON` 保留精度，禁止普通 `Number` 截断。
   - 金额运算统一走 `src/core/decimal.ts`，对外金额统一使用主货币单位（元）。
