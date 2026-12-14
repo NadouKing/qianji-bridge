@@ -40,6 +40,7 @@ import { LedgerStore } from "./store.ts";
 const GLOBAL_BOOK_ID = "-1";
 const MAX_SYNC_PAGES = 200;
 const CATALOG_TTL_SECONDS = 3600;
+const isReimbursementBillType = (type: number) => type === 15 || type === 21;
 
 export interface Credentials {
   account: string;
@@ -464,7 +465,7 @@ export class LedgerEngine {
     const parents = new Set<string>();
     for (const id of ids) {
       const row = this.store.getBill(id);
-      if (!row || (row.type !== 20 && row.type !== 15)) continue;
+      if (!row || (row.type !== 20 && !isReimbursementBillType(row.type))) continue;
       const extra = billExtra(cachedRawBill(row));
       const source = String(row.type === 20 ? extra.refundsid : extra.bxsid);
       if (isPositiveLongId(source) && !deleted.has(source)) parents.add(source);
@@ -754,7 +755,7 @@ export class LedgerEngine {
       }
       for (const [id, total] of allocated) {
         const row = this.store.getBill(id);
-        if (row?.type !== 15 || row.money !== total) {
+        if (!row || !isReimbursementBillType(row.type) || row.money !== total) {
           throw new AppError("WRITE_CONFIRMATION_FAILED", "报销入账缺失或与分摊金额不符");
         }
         const bill = toPublicBill(cachedRawBill(row));
@@ -775,7 +776,7 @@ export class LedgerEngine {
     return this.runWrite(opts.requestId, "delete_reimbursement", { reimbursementBillId: id }, opts.expectedBills, async (session) => {
       const row = this.store.getBill(id);
       if (!row) throw new AppError("BILL_NOT_FOUND", "报销入账账单不存在");
-      if (Number(row.type) !== 15) throw new AppError("BILL_SCENARIO_MISMATCH", "目标账单不是报销入账子账单");
+      if (!isReimbursementBillType(Number(row.type))) throw new AppError("BILL_SCENARIO_MISMATCH", "目标账单不是报销入账子账单");
       await this.deleteAndVerify(session, [id]);
       return { deleted: true, reimbursementBillId: id };
     });

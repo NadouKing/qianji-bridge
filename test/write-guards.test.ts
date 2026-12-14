@@ -7,8 +7,8 @@ import { createMockUpstream } from "./mock-upstream.ts";
 
 const expense = { type: 0 as const, money: 10, categoryId: "201", remark: "before" };
 
-function pullPage(changes: Record<string, unknown>[] = []) {
-  return Response.json({ ec: 200, data: { changes, deletes: [], bookid: -1,
+function pullPage(changes: Record<string, unknown>[] = [], deletes: string[] = []) {
+  return Response.json({ ec: 200, data: { changes, deletes, bookid: -1,
     pageoffset: 0, pagesign: "", hasmore: 0, lasttimes: {} } });
 }
 
@@ -225,5 +225,54 @@ test("different IDs cannot apply competing patches against the same snapshot", a
   assert.equal(upstream.getStats().syncCalls, 2);
   assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
   assert.ok(results.some(r => r.status === "rejected" && r.reason.code === "LEDGER_BUSY"));
+  engine.store.close();
+});
+
+test("v2 reimbursement child bills (type 21) are accepted on readback and checked on deletion", async () => {
+  let sourceId = "";
+  let phase: "initial" | "reimbursed" | "dangling" | "clean" = "initial";
+  const { engine } = fixture((path) => {
+    if (path === "/baoxiao/baoxiao") {
+      phase = "reimbursed";
+      return Response.json({ ec: 200, data: { bills: [] } });
+    }
+    if (path === "/bill/syncall" && phase === "reimbursed") {
+      phase = "dangling";
+      return Response.json({ ec: 200, data: { sync_result: { bill: { new_ids: [], update_ids: [], del_ids: ["21001"], conf_ids: [], has_failed: false } } } });
+    }
+    if (path === "/bill/syncall" && phase === "dangling") {
+      phase = "clean";
+      return Response.json({ ec: 200, data: { sync_result: { bill: { new_ids: [], update_ids: [], del_ids: ["21001"], conf_ids: [], has_failed: false } } } });
+    }
+    if (path === "/syncv2/pull" && phase !== "initial") {
+      const base = { bookid: "1", time: 1700000000 };
+      if (phase === "reimbursed") {
+        return pullPage([
+          { ...base, id: sourceId, type: 5, money: 10, extra: { bxs: { "21001": 8 } } },
+          { ...base, id: "21001", type: 21, money: 8, assetid: "102", remark: "v2报销", extra: { bxsid: sourceId, tags: [] } },
+        ]);
+      }
+      if (phase === "dangling") {
+        return pullPage([{ ...base, id: sourceId, type: 5, money: 10, extra: { bxs: { "21001": 8 } } }], ["21001"]);
+      }
+      return pullPage([{ ...base, id: sourceId, type: 5, money: 10, extra: { bxs: {} } }], ["21001"]);
+    }
+    return undefined;
+  });
+  const source = await engine.createBills([{ ...expense, reimbursable: true }], { requestId: "src-21" });
+  sourceId = source.bills[0]!.id;
+  const reimbursed = await engine.reimburseBills(
+    { sourceBillIds: [sourceId], money: 8, assetId: "102", time: 1700000000, remark: "v2报销" },
+    { requestId: "reimb-21" },
+  );
+  assert.equal(reimbursed.bills.length, 2);
+  assert.equal(reimbursed.bills[1]!.type, 21);
+
+  const { fingerprint: childHash } = await engine.getBill("21001");
+  // 若删除后源账单仍残留 bxs 指向 21001，应拒绝确认
+  await assert.rejects(
+    engine.deleteReimbursement("21001", { requestId: "del-dangling-21", expectedBills: [{ billId: "21001", hash: childHash }] }),
+    { code: "WRITE_CONFIRMATION_FAILED" },
+  );
   engine.store.close();
 });
