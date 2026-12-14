@@ -156,7 +156,10 @@ test("one malformed sync batch cannot replace old bills or advance its cursor", 
 });
 
 test("each new reimbursement row must equal the linked allocations", async () => {
-  for (const actual of [8, 7]) {
+  for (const [actual, overrides] of [
+    [8, {}], [7, {}], [8, { assetid: "101" }], [8, { time: 1700000001 }],
+    [8, { remark: "different" }], [8, { extra: { bxsid: "1", tags: ["other"] } }],
+  ] as const) {
     let sourceId = "";
     let reimbursed = false;
     const { engine } = fixture((path) => {
@@ -168,15 +171,17 @@ test("each new reimbursement row must equal the linked allocations", async () =>
         const base = { bookid: "1", time: 1700000000 };
         return pullPage([
           { ...base, id: sourceId, type: 5, money: 10, extra: { bxs: { "99": 8 } } },
-          { ...base, id: "99", type: 15, money: actual, extra: { bxsid: sourceId } },
+          { ...base, id: "99", type: 15, money: actual, assetid: "102", remark: "match",
+            extra: { bxsid: sourceId, tags: ["item"] }, ...overrides },
         ]);
       }
       return undefined;
     });
     const source = await engine.createBills([{ ...expense, reimbursable: true }], { requestId: "source" });
     sourceId = source.bills[0]!.id;
-    const result = engine.reimburseBills({ sourceBillIds: [sourceId], money: 8 }, { requestId: "claim" });
-    if (actual === 8) assert.equal((await result).bills.length, 2);
+    const result = engine.reimburseBills({ sourceBillIds: [sourceId], money: 8, assetId: "102",
+      time: 1700000000, remark: "match", tagIds: ["item"] }, { requestId: "claim" });
+    if (actual === 8 && !Object.keys(overrides).length) assert.equal((await result).bills.length, 2);
     else await assert.rejects(result, { code: "WRITE_CONFIRMATION_FAILED" });
     engine.store.close();
   }
@@ -193,4 +198,19 @@ test("cascade deletion requires fingerprints of related records too", async () =
   }), { code: "INVALID_FINGERPRINT" });
   assert.equal(upstream.getStats().billCount, 2);
   engine.store.close();
+});
+
+test("deleting a refund cannot be confirmed with a dangling link on the source bill", async () => {
+  for (const generic of [true, false]) {
+    const { engine } = fixture();
+    const { bills } = await engine.createBills([expense], { requestId: "source" });
+    const sourceBillId = bills[0]!.id;
+    const { bill } = await engine.createRefund({ sourceBillId, money: 2 }, { requestId: "refund" });
+    const { fingerprint: hash } = await engine.getBill(bill.id);
+    const opts = { requestId: "delete", expectedBills: [{ billId: bill.id, hash }] };
+    const result = generic ? engine.deleteBills([{ billId: bill.id }], opts) : engine.deleteRefund(bill.id, opts);
+    await assert.rejects(result, { code: "WRITE_CONFIRMATION_FAILED" });
+    assert.equal(engine.getOperationStatus("delete").state, "uncertain");
+    engine.store.close();
+  }
 });

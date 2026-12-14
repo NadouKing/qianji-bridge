@@ -218,7 +218,7 @@ export class LedgerEngine {
     });
   }
 
-  /** 查询账单并返回精确汇总（默认自动确保已完成首次同步）。 */
+  /** 一次读取完整筛选范围，预对账不受交互查询的分页上限影响。 */
   async matchingBills(filter: Omit<QueryBillsFilter, "offset" | "limit">) {
     await this.ensureSynced(filter.refresh === true);
     const startTime = filter.startTime ?? (filter.startDate ? parseDayBoundary(filter.startDate, false) : undefined);
@@ -453,14 +453,35 @@ export class LedgerEngine {
       if (uniqueIds.some((id) => !guarded.has(id))) {
         throw new AppError("INVALID_FINGERPRINT", "删除前需核对全部目标账单及级联记录的最新指纹");
       }
-      const syncResult = await this.client.syncBills(session, { bills: { dellist: uniqueIds } });
-      assertSyncSucceeded(syncResult, uniqueIds, "delete");
-      await this.readBack(session);
-      for (const id of uniqueIds) {
-        if (this.store.getBill(id)) throw new AppError("WRITE_CONFIRMATION_FAILED", `删除后回读仍存在账单 ${id}`);
-      }
+      await this.deleteAndVerify(session, uniqueIds);
       return { deletedIds: uniqueIds };
     });
+  }
+
+  private async deleteAndVerify(session: SessionAuth, ids: string[]) {
+    const deleted = new Set(ids);
+    const parents = new Set<string>();
+    for (const id of ids) {
+      const row = this.store.getBill(id);
+      if (!row || (row.type !== 20 && row.type !== 15)) continue;
+      const extra = billExtra(cachedRawBill(row));
+      const source = String(row.type === 20 ? extra.refundsid : extra.bxsid);
+      if (source !== "-1" && source !== "undefined" && !deleted.has(source)) parents.add(source);
+    }
+    const result = await this.client.syncBills(session, { bills: { dellist: ids } });
+    assertSyncSucceeded(result, ids, "delete");
+    await this.readBack(session);
+    for (const id of deleted) {
+      if (this.store.getBill(id)) throw new AppError("WRITE_CONFIRMATION_FAILED", `删除后回读仍存在账单 ${id}`);
+    }
+    for (const id of parents) {
+      const row = this.store.getBill(id);
+      if (!row) throw new AppError("WRITE_CONFIRMATION_FAILED", "删除后源账单缺失");
+      const extra = billExtra(cachedRawBill(row));
+      if ([...Object.keys(extra.rfds ?? {}), ...Object.keys(extra.bxs ?? {})].some(key => deleted.has(key))) {
+        throw new AppError("WRITE_CONFIRMATION_FAILED", "删除后仍存在退款或报销关联");
+      }
+    }
   }
 
   /** 创建转账或信用卡还款（支持手续费 fee 或立减 discount，二选一）。 */
@@ -649,10 +670,7 @@ export class LedgerEngine {
       const row = this.store.getBill(id);
       if (!row) throw new AppError("BILL_NOT_FOUND", "退款账单不存在");
       if (Number(row.type) !== 20) throw new AppError("BILL_SCENARIO_MISMATCH", "目标账单不是退款账单");
-      const syncResult = await this.client.syncBills(session, { bills: { dellist: [id] } });
-      assertSyncSucceeded(syncResult, [id], "delete");
-      await this.readBack(session);
-      if (this.store.getBill(id)) throw new AppError("WRITE_CONFIRMATION_FAILED", "退款删除后回读仍存在");
+      await this.deleteAndVerify(session, [id]);
       return { deleted: true, refundBillId: id };
     });
   }
@@ -738,7 +756,14 @@ export class LedgerEngine {
         if (row?.type !== 15 || row.money !== total) {
           throw new AppError("WRITE_CONFIRMATION_FAILED", "报销入账缺失或与分摊金额不符");
         }
-        bills.push(toPublicBill(cachedRawBill(row)));
+        const bill = toPublicBill(cachedRawBill(row));
+        if ((input.assetId !== undefined && bill.assetId !== (req.assetId === "-1" ? null : req.assetId)) ||
+            (input.time !== undefined && bill.time !== input.time) ||
+            (input.remark !== undefined && bill.remark !== input.remark) ||
+            (input.tagIds !== undefined && fingerprint(bill.tagIds) !== fingerprint(req.tagIds))) {
+          throw new AppError("WRITE_CONFIRMATION_FAILED", "报销入账字段与提交内容不符");
+        }
+        bills.push(bill);
       }
       return { bills };
     });
@@ -750,10 +775,7 @@ export class LedgerEngine {
       const row = this.store.getBill(id);
       if (!row) throw new AppError("BILL_NOT_FOUND", "报销入账账单不存在");
       if (Number(row.type) !== 15) throw new AppError("BILL_SCENARIO_MISMATCH", "目标账单不是报销入账子账单");
-      const syncResult = await this.client.syncBills(session, { bills: { dellist: [id] } });
-      assertSyncSucceeded(syncResult, [id], "delete");
-      await this.readBack(session);
-      if (this.store.getBill(id)) throw new AppError("WRITE_CONFIRMATION_FAILED", "报销入账删除后仍存在");
+      await this.deleteAndVerify(session, [id]);
       return { deleted: true, reimbursementBillId: id };
     });
   }
