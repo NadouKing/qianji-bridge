@@ -126,8 +126,8 @@ export class LedgerStore {
     };
   }
 
-  saveSession(session: StoredSession): void {
-    this.db.query(`
+  saveSession(session: StoredSession): boolean {
+    const result = this.db.query(`
       INSERT INTO session (id, uid, utoken, devid, base_currency, user_json, updated_at)
       VALUES (1, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
@@ -137,13 +137,9 @@ export class LedgerStore {
         base_currency = excluded.base_currency,
         user_json = excluded.user_json,
         updated_at = excluded.updated_at
+      WHERE session.uid = excluded.uid
     `).run(session.uid, session.utoken, session.devid, session.baseCurrency, session.userJson, session.updatedAt);
-  }
-
-  clearBillsAndSync(): void {
-    this.db.transaction(() => {
-      this.db.exec("DELETE FROM bills; DELETE FROM sync_state; DELETE FROM catalog;");
-    })();
+    return result.changes === 1;
   }
 
   getSyncState(): { lasttimes: unknown; syncedAt: number } | null {
@@ -161,22 +157,6 @@ export class LedgerStore {
     syncedAt: number;
     replaceAll?: boolean;
   }): void {
-    const upsert = this.db.query(`
-      INSERT INTO bills (id, bookid, time, createtime, type, money, cateid, assetid, fromid, targetid, remark, raw_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        bookid = excluded.bookid,
-        time = excluded.time,
-        createtime = excluded.createtime,
-        type = excluded.type,
-        money = excluded.money,
-        cateid = excluded.cateid,
-        assetid = excluded.assetid,
-        fromid = excluded.fromid,
-        targetid = excluded.targetid,
-        remark = excluded.remark,
-        raw_json = excluded.raw_json
-    `);
     const del = this.db.query("DELETE FROM bills WHERE id = ?");
     const saveCursor = this.db.query(`
       INSERT INTO sync_state (id, lasttimes_json, synced_at) VALUES (1, ?, ?)
@@ -184,22 +164,7 @@ export class LedgerStore {
     `);
     this.db.transaction(() => {
       if (batch.replaceAll) this.db.exec("DELETE FROM bills");
-      for (const bill of batch.changes) {
-        upsert.run(
-          String(bill.id),
-          String(bill.bookid ?? "-1"),
-          Number(bill.time ?? 0),
-          Number(bill.createtime ?? 0),
-          Number(bill.type ?? 0),
-          Number(bill.money ?? 0),
-          String(bill.cateid ?? "-1"),
-          String(bill.assetid ?? "-1"),
-          String(bill.fromid ?? "-1"),
-          String(bill.targetid ?? "-1"),
-          String(bill.remark ?? ""),
-          JSON.stringify(bill),
-        );
-      }
+      this.upsertBills(batch.changes);
       for (const id of batch.deletes) del.run(id);
       saveCursor.run(JSON.stringify(batch.lasttimes), batch.syncedAt);
     })();
@@ -238,12 +203,14 @@ export class LedgerStore {
     return row ? toBillRow(row) : null;
   }
 
-  listAllBills(): BillRow[] {
+  listBills(bookId?: string, start = Number.MIN_SAFE_INTEGER, end = Number.MAX_SAFE_INTEGER): BillRow[] {
+    const byBook = bookId === undefined ? "" : "bookid = ? AND ";
     const rows = this.db.query<{
       id: string; bookid: string; time: number; createtime: number; type: number;
       money: number; cateid: string; assetid: string; fromid: string; targetid: string;
       remark: string; raw_json: string;
-    }, []>("SELECT * FROM bills ORDER BY time DESC, id DESC").all();
+    }, (string | number)[]>(`SELECT * FROM bills WHERE ${byBook}time BETWEEN ? AND ? ORDER BY time DESC, id DESC`)
+      .all(...(bookId === undefined ? [start, end] : [bookId, start, end]));
     return rows.map(toBillRow);
   }
 
@@ -288,19 +255,25 @@ export class LedgerStore {
     };
   }
 
-  saveReceipt(receipt: OperationReceipt): void {
-    this.db.query(`
-      INSERT INTO receipts (request_id, tool, args_hash, state, result_json, error_json, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+  /** SQLite 主键同时约束并发调用和分开的 CLI 进程。只有待确认的同一操作能再次占位。 */
+  claimReceipt(requestId: string, tool: string, argsHash: string, now: number, resume: boolean): boolean {
+    const result = this.db.query(`
+      INSERT INTO receipts (request_id, tool, args_hash, state, updated_at)
+      VALUES (?, ?, ?, 'pending', ?)
       ON CONFLICT(request_id) DO UPDATE SET
-        state = excluded.state,
-        result_json = excluded.result_json,
-        error_json = excluded.error_json,
-        updated_at = excluded.updated_at
-    `).run(
-      receipt.requestId, receipt.tool, receipt.argsHash, receipt.state,
-      receipt.resultJson, receipt.errorJson, receipt.updatedAt,
-    );
+        state = 'pending', error_json = NULL, updated_at = excluded.updated_at
+      WHERE ? AND state = 'awaitingConfirmation' AND tool = excluded.tool AND args_hash = excluded.args_hash
+    `).run(requestId, tool, argsHash, now, Number(resume));
+    return result.changes === 1;
+  }
+
+  finishReceipt(requestId: string, state: Exclude<ReceiptState, "pending">, payload: unknown, now: number): void {
+    const data = JSON.stringify(payload);
+    const result = this.db.query(`
+      UPDATE receipts SET state = ?, result_json = ?, error_json = ?, updated_at = ?
+      WHERE request_id = ? AND state = 'pending'
+    `).run(state, state === "confirmed" ? data : null, state === "confirmed" ? null : data, now, requestId);
+    if (result.changes !== 1) throw new Error("写入回执状态异常，请先核查账目");
   }
 }
 

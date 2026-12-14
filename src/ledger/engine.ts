@@ -219,20 +219,18 @@ export class LedgerEngine {
   }
 
   /** 查询账单并返回精确汇总（默认自动确保已完成首次同步）。 */
-  async queryBills(filter: QueryBillsFilter = {}) {
+  async matchingBills(filter: Omit<QueryBillsFilter, "offset" | "limit">) {
     await this.ensureSynced(filter.refresh === true);
     const startTime = filter.startTime ?? (filter.startDate ? parseDayBoundary(filter.startDate, false) : undefined);
     const endTime = filter.endTime ?? (filter.endDate ? parseDayBoundary(filter.endDate, true) : undefined);
     const bookId = filter.bookId ? normalizeBookId(filter.bookId) : undefined;
     const keyword = filter.remarkKeyword?.trim().toLowerCase();
-    const limit = Math.min(Math.max(filter.limit ?? 500, 1), 2000);
-    const offset = Math.max(filter.offset ?? 0, 0);
+    if (startTime !== undefined && endTime !== undefined && startTime > endTime) {
+      throw new AppError("INVALID_DATE", "起始时间晚于结束时间");
+    }
 
     const matched: PublicBill[] = [];
-    for (const row of this.store.listAllBills()) {
-      if (bookId && row.bookid !== bookId) continue;
-      if (startTime !== undefined && row.time < startTime) continue;
-      if (endTime !== undefined && row.time > endTime) continue;
+    for (const row of this.store.listBills(bookId, startTime, endTime)) {
       if (filter.types?.length && !filter.types.includes(row.type)) continue;
       if (filter.categoryId && row.cateid !== filter.categoryId) continue;
       if (filter.assetId && row.assetid !== filter.assetId && row.fromid !== filter.assetId && row.targetid !== filter.assetId) continue;
@@ -244,6 +242,13 @@ export class LedgerEngine {
       matched.push(bill);
     }
 
+    return matched;
+  }
+
+  async queryBills(filter: QueryBillsFilter = {}) {
+    const matched = await this.matchingBills(filter);
+    const limit = Math.min(Math.max(filter.limit ?? 500, 1), 2000);
+    const offset = Math.max(filter.offset ?? 0, 0);
     const sort = filter.sort ?? "timeDesc";
     matched.sort((a, b) => {
       if (sort === "timeAsc") return a.time - b.time || a.id.localeCompare(b.id);
@@ -368,16 +373,7 @@ export class LedgerEngine {
           ...(hasExtra ? { extra } : {}),
         });
       }
-      const syncResult = await this.client.syncBills(session, { bills: { changelist: payloads } });
-      assertSyncSucceeded(syncResult, payloads.map((b) => String(b.id)), "create");
-      await this.pullBills(session, false);
-      this.store.invalidateCatalog("assets");
-      const verified = payloads.map((b) => {
-        const row = this.store.getBill(String(b.id));
-        if (!row) throw new AppError("WRITE_CONFIRMATION_FAILED", `新建账单 ${String(b.id)} 写后回读未确认`);
-        return toPublicBill(cachedRawBill(row));
-      });
-      return { bills: verified };
+      return { bills: await this.syncChanges(session, payloads, "create") };
     });
   }
 
@@ -387,8 +383,7 @@ export class LedgerEngine {
     const ids = updates.map((u) => normalizeBillId(u.billId));
     if (new Set(ids).size !== ids.length) throw new AppError("INVALID_UPDATES", "updates 存在重复 billId");
     return this.runWrite(opts.requestId, "update_bills", { updates }, opts.expectedBills, async (session) => {
-      await this.pullBills(session, false);
-      const prepared: Array<{ id: string; raw: Record<string, unknown> }> = [];
+      const prepared: Record<string, unknown>[] = [];
       for (const { billId, patch } of updates) {
         const id = normalizeBillId(billId);
         const row = this.store.getBill(id);
@@ -428,18 +423,9 @@ export class LedgerEngine {
         raw.updatetime = Math.floor(this.now() / 1000);
         raw.status = 2;
         for (const field of DISPLAY_FIELDS) delete raw[field];
-        prepared.push({ id, raw });
+        prepared.push(raw);
       }
-      const syncResult = await this.client.syncBills(session, { bills: { changelist: prepared.map((p) => p.raw) } });
-      assertSyncSucceeded(syncResult, prepared.map((p) => p.id), "update");
-      await this.pullBills(session, false);
-      this.store.invalidateCatalog("assets");
-      const bills = prepared.map(({ id }) => {
-        const row = this.store.getBill(id);
-        if (!row) throw new AppError("WRITE_CONFIRMATION_FAILED", `修改后回读未找到账单 ${id}`);
-        return toPublicBill(cachedRawBill(row));
-      });
-      return { bills };
+      return { bills: await this.syncChanges(session, prepared, "update") };
     });
   }
 
@@ -447,7 +433,6 @@ export class LedgerEngine {
   async deleteBills(deletions: Array<{ billId: string; cascadeRelatedBills?: boolean }>, opts: WriteOptions = {}) {
     if (deletions.length === 0) throw new AppError("INVALID_DELETIONS", "deletions 不能为空");
     return this.runWrite(opts.requestId, "delete_bills", { deletions }, opts.expectedBills, async (session) => {
-      await this.pullBills(session, false);
       const allIds: string[] = [];
       for (const item of deletions) {
         const id = normalizeBillId(item.billId);
@@ -464,10 +449,13 @@ export class LedgerEngine {
         allIds.push(...related, id);
       }
       const uniqueIds = [...new Set(allIds)];
+      const guarded = new Set(opts.expectedBills?.map((item) => item.billId));
+      if (uniqueIds.some((id) => !guarded.has(id))) {
+        throw new AppError("INVALID_FINGERPRINT", "删除前需核对全部目标账单及级联记录的最新指纹");
+      }
       const syncResult = await this.client.syncBills(session, { bills: { dellist: uniqueIds } });
       assertSyncSucceeded(syncResult, uniqueIds, "delete");
-      await this.pullBills(session, false);
-      this.store.invalidateCatalog("assets");
+      await this.readBack(session);
       for (const id of uniqueIds) {
         if (this.store.getBill(id)) throw new AppError("WRITE_CONFIRMATION_FAILED", `删除后回读仍存在账单 ${id}`);
       }
@@ -517,13 +505,8 @@ export class LedgerEngine {
         images: [],
         extra,
       };
-      const syncResult = await this.client.syncBills(session, { bills: { changelist: [raw] } });
-      assertSyncSucceeded(syncResult, [id], "create");
-      await this.pullBills(session, false);
-      this.store.invalidateCatalog("assets");
-      const row = this.store.getBill(id);
-      if (!row) throw new AppError("WRITE_CONFIRMATION_FAILED", "转账创建后回读未确认");
-      return { bill: toPublicBill(cachedRawBill(row)) };
+      const bills = await this.syncChanges(session, [raw], "create");
+      return { bill: bills[0]! };
     });
   }
 
@@ -531,7 +514,6 @@ export class LedgerEngine {
   async updateTransfer(billId: string, patch: UpdateTransferPatch, opts: WriteOptions = {}) {
     const id = normalizeBillId(billId);
     return this.runWrite(opts.requestId, "update_transfer", { billId: id, patch }, opts.expectedBills, async (session) => {
-      await this.pullBills(session, false);
       const row = this.store.getBill(id);
       if (!row) throw new AppError("BILL_NOT_FOUND", `账单 ${id} 不存在`);
       const raw = cachedRawBill(row);
@@ -579,13 +561,8 @@ export class LedgerEngine {
       raw.targetact = String(target.name ?? "");
       raw.descinfo = `${String(from.name ?? "")}->${String(target.name ?? "")}`;
 
-      const syncResult = await this.client.syncBills(session, { bills: { changelist: [raw] } });
-      assertSyncSucceeded(syncResult, [id], "update");
-      await this.pullBills(session, false);
-      this.store.invalidateCatalog("assets");
-      const after = this.store.getBill(id);
-      if (!after) throw new AppError("WRITE_CONFIRMATION_FAILED", "转账修改后回读未确认");
-      return { bill: toPublicBill(cachedRawBill(after)) };
+      const bills = await this.syncChanges(session, [raw], "update");
+      return { bill: bills[0]! };
     });
   }
 
@@ -597,7 +574,6 @@ export class LedgerEngine {
     const sourceId = normalizeBillId(input.sourceBillId);
     requireMoney(input.money, "退款金额");
     return this.runWrite(opts.requestId, "create_refund", input, opts.expectedBills, async (session) => {
-      await this.pullBills(session, false);
       const sourceRow = this.store.getBill(sourceId);
       if (!sourceRow) throw new AppError("BILL_NOT_FOUND", "退款源账单不存在");
       const sourceRaw = cachedRawBill(sourceRow);
@@ -612,16 +588,13 @@ export class LedgerEngine {
       if (input.remark) payload.remark = input.remark;
       if (input.tagIds?.length) payload.tags = input.tagIds.map(normalizeTagId);
 
-      const returned = await this.client.refundBill(session, sourceId, payload);
-      this.store.upsertBills(returned);
-      await this.pullBills(session, false);
-      this.store.invalidateCatalog("assets");
+      await this.client.refundBill(session, sourceId, payload);
+      await this.readBack(session);
       const afterSource = this.store.getBill(sourceId);
       if (!afterSource) throw new AppError("WRITE_CONFIRMATION_FAILED", "退款后未确认源账单");
       const newIds = [...refundRelationshipMap(cachedRawBill(afterSource)).keys()].filter((id) => !prevIds.has(id));
-      const newRow = newIds.length === 1 ? this.store.getBill(newIds[0]!) : null;
-      if (!newRow) throw new AppError("WRITE_CONFIRMATION_FAILED", "退款后未确认唯一的新退款子账单");
-      return { bill: toPublicBill(cachedRawBill(newRow)) };
+      if (newIds.length !== 1) throw new AppError("WRITE_CONFIRMATION_FAILED", "退款后未确认唯一的新退款子账单");
+      return { bill: this.verifyRefund(newIds[0]!, sourceId, payload) };
     });
   }
 
@@ -632,7 +605,6 @@ export class LedgerEngine {
   ) {
     const id = normalizeBillId(refundBillId);
     return this.runWrite(opts.requestId, "update_refund", { refundBillId: id, patch }, opts.expectedBills, async (session) => {
-      await this.pullBills(session, false);
       const row = this.store.getBill(id);
       if (!row) throw new AppError("BILL_NOT_FOUND", "退款账单不存在");
       const raw = cachedRawBill(row);
@@ -652,27 +624,34 @@ export class LedgerEngine {
       if (remark) payload.remark = remark;
       if (tagIds.length > 0) payload.tags = tagIds;
 
-      const returned = await this.client.refundBill(session, sourceId, payload);
-      this.store.upsertBills(returned);
-      await this.pullBills(session, false);
-      this.store.invalidateCatalog("assets");
-      const after = this.store.getBill(id);
-      if (!after) throw new AppError("WRITE_CONFIRMATION_FAILED", "退款修改后未确认");
-      return { bill: toPublicBill(cachedRawBill(after)) };
+      await this.client.refundBill(session, sourceId, payload);
+      await this.readBack(session);
+      return { bill: this.verifyRefund(id, sourceId, payload) };
     });
+  }
+
+  private verifyRefund(id: string, sourceId: string, payload: Record<string, unknown>) {
+    const source = this.store.getBill(sourceId);
+    const row = this.store.getBill(id);
+    const bill = row && toPublicBill(cachedRawBill(row));
+    if (!source || !bill || bill.type !== 20 || bill.refundSourceBillId !== sourceId ||
+        refundRelationshipMap(cachedRawBill(source)).get(id) !== payload.money ||
+        bill.money !== payload.money || bill.time !== payload.time || bill.remark !== (payload.remark ?? "") ||
+        bill.assetId !== (payload.assetid ?? null) || fingerprint(bill.tagIds) !== fingerprint(payload.tags ?? [])) {
+      throw new AppError("WRITE_CONFIRMATION_FAILED", "退款内容或关联金额与提交值不符");
+    }
+    return bill;
   }
 
   async deleteRefund(refundBillId: string, opts: WriteOptions = {}) {
     const id = normalizeBillId(refundBillId);
     return this.runWrite(opts.requestId, "delete_refund", { refundBillId: id }, opts.expectedBills, async (session) => {
-      await this.pullBills(session, false);
       const row = this.store.getBill(id);
       if (!row) throw new AppError("BILL_NOT_FOUND", "退款账单不存在");
       if (Number(row.type) !== 20) throw new AppError("BILL_SCENARIO_MISMATCH", "目标账单不是退款账单");
       const syncResult = await this.client.syncBills(session, { bills: { dellist: [id] } });
       assertSyncSucceeded(syncResult, [id], "delete");
-      await this.pullBills(session, false);
-      this.store.invalidateCatalog("assets");
+      await this.readBack(session);
       if (this.store.getBill(id)) throw new AppError("WRITE_CONFIRMATION_FAILED", "退款删除后回读仍存在");
       return { deleted: true, refundBillId: id };
     });
@@ -696,7 +675,6 @@ export class LedgerEngine {
     if (new Set(ids).size !== ids.length) throw new AppError("INVALID_SOURCE_BILLS", "sourceBillIds 不能重复");
     requireMoney(input.money, "报销金额");
     return this.runWrite(opts.requestId, "reimburse_bills", input, opts.expectedBills, async (session) => {
-      await this.pullBills(session, false);
       const sources = ids.map((id) => {
         const row = this.store.getBill(id);
         if (!row) throw new AppError("BILL_NOT_FOUND", `待报销源账单 ${id} 不存在`);
@@ -722,9 +700,8 @@ export class LedgerEngine {
         remark: input.remark,
         tagIds: (input.tagIds ?? []).map(normalizeTagId),
       };
-      let returned: { bills: Record<string, unknown>[] };
       try {
-        returned = await this.client.reimburseBills(session, req);
+        await this.client.reimburseBills(session, req);
       } catch (error) {
         if (error instanceof AppError && error.code === "QIANJI_REIMBURSEMENT_UPGRADE_REQUIRED") {
           if (!input.confirmReimbursementUpgrade) {
@@ -734,26 +711,35 @@ export class LedgerEngine {
             );
           }
           await this.client.upgradeReimbursement(session);
-          returned = await this.client.reimburseBills(session, req);
+          await this.client.reimburseBills(session, req);
         } else {
           throw error;
         }
       }
-      this.store.upsertBills(returned.bills);
-      await this.pullBills(session, false);
-      this.store.invalidateCatalog("assets");
-      const affectedIds = new Set(ids);
+      await this.readBack(session);
+      const bills: PublicBill[] = [];
+      const allocated = new Map<string, number>();
       for (const src of sources) {
         const after = this.store.getBill(src.id);
         if (!after) throw new AppError("WRITE_CONFIRMATION_FAILED", `报销后未确认源账单 ${src.id}`);
-        for (const relId of reimbursementRelationshipMap(cachedRawBill(after)).keys()) {
-          if (!src.prevIds.has(relId)) affectedIds.add(relId);
+        const raw = cachedRawBill(after);
+        bills.push(toPublicBill(raw));
+        const relations = reimbursementRelationshipMap(raw);
+        const added = new Map([...relations].filter(([id]) => !src.prevIds.has(id)));
+        const amount = allocations[src.id]!.money;
+        if (relationshipTotal(added) !== amount ||
+            decimalSubtract(relationshipTotal(relations), src.prevTotal) !== amount) {
+          throw new AppError("WRITE_CONFIRMATION_FAILED", "报销金额与新增关联记录不一致");
         }
+        for (const [id, part] of added) allocated.set(id, decimalAdd(allocated.get(id) ?? 0, part));
       }
-      const bills = [...affectedIds]
-        .map((id) => this.store.getBill(id))
-        .filter((row): row is NonNullable<typeof row> => Boolean(row))
-        .map((row) => toPublicBill(cachedRawBill(row)));
+      for (const [id, total] of allocated) {
+        const row = this.store.getBill(id);
+        if (row?.type !== 15 || row.money !== total) {
+          throw new AppError("WRITE_CONFIRMATION_FAILED", "报销入账缺失或与分摊金额不符");
+        }
+        bills.push(toPublicBill(cachedRawBill(row)));
+      }
       return { bills };
     });
   }
@@ -761,14 +747,12 @@ export class LedgerEngine {
   async deleteReimbursement(reimbursementBillId: string, opts: WriteOptions = {}) {
     const id = normalizeBillId(reimbursementBillId);
     return this.runWrite(opts.requestId, "delete_reimbursement", { reimbursementBillId: id }, opts.expectedBills, async (session) => {
-      await this.pullBills(session, false);
       const row = this.store.getBill(id);
       if (!row) throw new AppError("BILL_NOT_FOUND", "报销入账账单不存在");
       if (Number(row.type) !== 15) throw new AppError("BILL_SCENARIO_MISMATCH", "目标账单不是报销入账子账单");
       const syncResult = await this.client.syncBills(session, { bills: { dellist: [id] } });
       assertSyncSucceeded(syncResult, [id], "delete");
-      await this.pullBills(session, false);
-      this.store.invalidateCatalog("assets");
+      await this.readBack(session);
       if (this.store.getBill(id)) throw new AppError("WRITE_CONFIRMATION_FAILED", "报销入账删除后仍存在");
       return { deleted: true, reimbursementBillId: id };
     });
@@ -779,12 +763,14 @@ export class LedgerEngine {
     const ids = sourceBillIds.map(normalizeBillId);
     return this.runWrite(opts.requestId, "cancel_reimbursements", { sourceBillIds: ids }, opts.expectedBills, async (session) => {
       await this.client.cancelReimbursement(session, ids);
-      await this.pullBills(session, false);
-      this.store.invalidateCatalog("assets");
-      const bills = ids
-        .map((id) => this.store.getBill(id))
-        .filter((row): row is NonNullable<typeof row> => Boolean(row))
-        .map((row) => toPublicBill(cachedRawBill(row)));
+      await this.readBack(session);
+      const bills = ids.map((id) => {
+        const row = this.store.getBill(id);
+        if (!row || reimbursementRelationshipMap(cachedRawBill(row)).size) {
+          throw new AppError("WRITE_CONFIRMATION_FAILED", "取消报销未确认");
+        }
+        return toPublicBill(cachedRawBill(row));
+      });
       return { bills };
     });
   }
@@ -822,7 +808,6 @@ export class LedgerEngine {
         }
         keys.push(image.imageKey);
       }
-      await this.pullBills(session, false);
       const row = this.store.getBill(billId);
       if (!row) throw new AppError("BILL_NOT_FOUND", `账单 ${billId} 不存在`);
       const raw = cachedRawBill(row);
@@ -831,16 +816,8 @@ export class LedgerEngine {
       if (images.length > 6) throw new AppError("IMAGE_LIMIT_EXCEEDED", "单笔账单最多关联 6 张图片");
       const next: Record<string, unknown> = { ...raw, images, status: 2, updatetime: Math.floor(this.now() / 1000) };
       for (const field of DISPLAY_FIELDS) delete next[field];
-      const syncResult = await this.client.syncBills(session, { bills: { changelist: [next] } });
-      assertSyncSucceeded(syncResult, [billId], "update");
-      await this.pullBills(session, false);
-      const afterRow = this.store.getBill(billId);
-      if (!afterRow) throw new AppError("WRITE_CONFIRMATION_FAILED", "关联附件后未查到账单");
-      const afterRaw = cachedRawBill(afterRow);
-      if (JSON.stringify(afterRaw.images ?? []) !== JSON.stringify(images)) {
-        throw new AppError("WRITE_CONFIRMATION_FAILED", "附件关联结果与预期不一致");
-      }
-      return { bill: toPublicBill(afterRaw) };
+      const bills = await this.syncChanges(session, [next], "update");
+      return { bill: bills[0]! };
     });
   }
 
@@ -857,80 +834,75 @@ export class LedgerEngine {
     args: Record<string, unknown>,
     expectedBills: ExpectedBill[] | undefined,
     action: (session: SessionAuth) => Promise<T>,
-  ): Promise<T & { requestId?: string; replayed?: boolean }> {
-    const argsHash = fingerprint({ tool, args });
-    if (requestId) {
-      const existing = this.store.getReceipt(requestId);
-      if (existing) {
-        if (existing.tool !== tool || existing.argsHash !== argsHash) {
-          throw new AppError("REQUEST_ID_CONFLICT", `requestId ${requestId} 已被不同参数占用`);
-        }
-        if (existing.state === "confirmed" && existing.resultJson) {
-          return { ...(JSON.parse(existing.resultJson) as T), requestId, replayed: true };
-        }
-        if (existing.state === "pending" || existing.state === "uncertain") {
-          throw new AppError("OPERATION_UNCERTAIN", `请求 ${requestId} 当前状态为 ${existing.state}，请先核查实际账目，禁止盲目重发`);
-        }
+  ): Promise<T & { requestId: string; replayed?: boolean }> {
+    if (!requestId?.trim()) throw new AppError("REQUEST_ID_REQUIRED", "写入必须提供非空 requestId");
+    const now = () => Math.floor(this.now() / 1000);
+    const { confirmReimbursementUpgrade, ...params } = args;
+    const resume = tool === "reimburse_bills" && confirmReimbursementUpgrade === true;
+    const argsHash = fingerprint({ tool, args: params });
+    const existing = this.store.getReceipt(requestId);
+    if (existing) {
+      if (existing.tool !== tool || existing.argsHash !== argsHash) {
+        throw new AppError("REQUEST_ID_CONFLICT", `requestId ${requestId} 已被不同参数占用`);
+      }
+      if (existing.state === "confirmed" && existing.resultJson) {
+        return { ...(JSON.parse(existing.resultJson) as T), requestId, replayed: true };
+      }
+      if (existing.state === "awaitingConfirmation") {
+        if (!resume) throw new AppError("QIANJI_REIMBURSEMENT_UPGRADE_REQUIRED", "请先确认报销升级");
+      } else {
+        throw new AppError("OPERATION_UNCERTAIN", `请求 ${requestId} 当前状态为 ${existing.state}，请先核查实际账目`);
       }
     }
 
-    return this.withSession(async (session) => {
-      if (expectedBills?.length) {
-        await this.pullBills(session, false);
-        for (const item of expectedBills) {
-          const row = this.store.getBill(normalizeBillId(item.billId));
-          if (!row) throw new AppError("BILL_CHANGED", `账单 ${item.billId} 已不存在，请刷新核对`);
-          const actualHash = billFingerprint(toPublicBill(cachedRawBill(row)));
-          if (actualHash !== item.hash) {
-            throw new AppError("BILL_CHANGED", `账单 ${item.billId} 已发生变化，请刷新重新核对后再写`);
-          }
-        }
+    // 仅只读同步允许自动续期。校验后直接从同一份快照构建写入，禁止重放 action。
+    const session = await this.withSession(async (auth) => {
+      await this.pullBills(auth, false);
+      return auth;
+    });
+    for (const item of expectedBills ?? []) {
+      const row = this.store.getBill(normalizeBillId(item.billId));
+      if (!row || billFingerprint(toPublicBill(cachedRawBill(row))) !== item.hash) {
+        throw new AppError("BILL_CHANGED", `账单 ${item.billId} 已变化或不存在，请刷新重新核对`);
       }
+    }
+    if (!this.store.claimReceipt(requestId, tool, argsHash, now(), resume)) {
+      throw new AppError("OPERATION_UNCERTAIN", "并发请求已占用该 requestId，请查询原回执");
+    }
+    try {
+      const result = await action(session);
+      this.store.finishReceipt(requestId, "confirmed", result, now());
+      return { ...result, requestId };
+    } catch (error) {
+      const payload = toErrorPayload(error);
+      const state = tool === "reimburse_bills" && !resume && payload.code === "QIANJI_REIMBURSEMENT_UPGRADE_REQUIRED"
+        ? "awaitingConfirmation" : "uncertain";
+      this.store.finishReceipt(requestId, state, payload, now());
+      throw error;
+    }
+  }
 
-      if (requestId) {
-        this.store.saveReceipt({
-          requestId,
-          tool,
-          argsHash,
-          state: "pending",
-          resultJson: null,
-          errorJson: null,
-          updatedAt: Math.floor(this.now() / 1000),
-        });
-      }
+  private async readBack(session: SessionAuth) {
+    this.store.invalidateCatalog("assets");
+    await this.withSession(async (auth) => {
+      if (auth.uid !== session.uid) throw new AppError("ACCOUNT_CHANGED", "回读账号发生变化，请核实账目");
+      await this.pullBills(auth, false);
+    });
+  }
 
-      try {
-        const result = await action(session);
-        if (requestId) {
-          this.store.saveReceipt({
-            requestId,
-            tool,
-            argsHash,
-            state: "confirmed",
-            resultJson: JSON.stringify(result),
-            errorJson: null,
-            updatedAt: Math.floor(this.now() / 1000),
-          });
-        }
-        return { ...result, ...(requestId ? { requestId } : {}) };
-      } catch (error) {
-        if (requestId) {
-          const payload = toErrorPayload(error);
-          const state = payload.code === "QIANJI_REIMBURSEMENT_UPGRADE_REQUIRED"
-            ? "awaitingConfirmation"
-            : "uncertain";
-          this.store.saveReceipt({
-            requestId,
-            tool,
-            argsHash,
-            state,
-            resultJson: null,
-            errorJson: JSON.stringify(payload),
-            updatedAt: Math.floor(this.now() / 1000),
-          });
-        }
-        throw error;
+  private async syncChanges(session: SessionAuth, changelist: Record<string, unknown>[], kind: "create" | "update") {
+    const result = await this.client.syncBills(session, { bills: { changelist } });
+    assertSyncSucceeded(result, changelist.map((raw) => String(raw.id)), kind);
+    await this.readBack(session);
+    // 创建与更新时间可能由服务端改写，其余公开业务字段必须与提交值一致。
+    const fields = ({ createTime: _created, updateTime: _updated, ...rest }: PublicBill) => rest;
+    return changelist.map((raw) => {
+      const row = this.store.getBill(String(raw.id));
+      const bill = row && toPublicBill(cachedRawBill(row));
+      if (!bill || fingerprint(fields(bill)) !== fingerprint(fields(toPublicBill(raw)))) {
+        throw new AppError("WRITE_CONFIRMATION_FAILED", `账单 ${String(raw.id)} 回读与提交内容不一致`);
       }
+      return bill;
     });
   }
 
@@ -958,11 +930,8 @@ export class LedgerEngine {
     }
     const devid = existing?.devid || randomUUID();
     const login = await this.client.login(creds.account, creds.password, devid);
-    if (existing && existing.uid !== login.uid) {
-      this.store.clearBillsAndSync();
-    }
     const nowSec = Math.floor(this.now() / 1000);
-    this.store.saveSession({
+    const saved = this.store.saveSession({
       uid: login.uid,
       utoken: login.utoken,
       devid,
@@ -970,6 +939,7 @@ export class LedgerEngine {
       userJson: JSON.stringify(login.user),
       updatedAt: nowSec,
     });
+    if (!saved) throw new AppError("ACCOUNT_CHANGED", "该数据库已绑定其他钱迹账号，请为新账号使用独立数据库");
     return { uid: login.uid, utoken: login.utoken, devid };
   }
 
