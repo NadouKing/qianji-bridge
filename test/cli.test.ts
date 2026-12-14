@@ -58,3 +58,13 @@ test("a second CLI process cannot sync while a writer owns the database", async 
     rmSync(dir, { recursive: true, force: true });
   }
 }, 20000);
+
+test("CLI waits for piped input and reports invalid writes with nonzero exit status", () => {
+  const proc = Bun.spawnSync([process.execPath, "src/cli.ts", "write", "create_bills"], {
+    stdin: Buffer.from("{}\n"),
+    env: { ...process.env, QIANJI_DB_PATH: ":memory:", QIANJI_ACCOUNT: "", QIANJI_PASSWORD: "" },
+  });
+  assert.equal(proc.exitCode, 1);
+  assert.equal(JSON.parse(proc.stderr.toString()).error.code, "INVALID_INPUT");
+  assert.equal(proc.stdout.length, 0);
+}, 20000);

@@ -5,6 +5,7 @@ import { AppError, toErrorPayload } from "../core/errors.ts";
 import { fingerprint } from "../core/fingerprint.ts";
 import {
   createBillId,
+  isPositiveLongId,
   normalizeAssetId,
   normalizeBillId,
   normalizeBookId,
@@ -466,7 +467,7 @@ export class LedgerEngine {
       if (!row || (row.type !== 20 && row.type !== 15)) continue;
       const extra = billExtra(cachedRawBill(row));
       const source = String(row.type === 20 ? extra.refundsid : extra.bxsid);
-      if (source !== "-1" && source !== "undefined" && !deleted.has(source)) parents.add(source);
+      if (isPositiveLongId(source) && !deleted.has(source)) parents.add(source);
     }
     const result = await this.client.syncBills(session, { bills: { dellist: ids } });
     assertSyncSucceeded(result, ids, "delete");
@@ -477,8 +478,8 @@ export class LedgerEngine {
     for (const id of parents) {
       const row = this.store.getBill(id);
       if (!row) throw new AppError("WRITE_CONFIRMATION_FAILED", "删除后源账单缺失");
-      const extra = billExtra(cachedRawBill(row));
-      if ([...Object.keys(extra.rfds ?? {}), ...Object.keys(extra.bxs ?? {})].some(key => deleted.has(key))) {
+      const raw = cachedRawBill(row);
+      if ([...refundRelationshipMap(raw).keys(), ...reimbursementRelationshipMap(raw).keys()].some(key => deleted.has(key))) {
         throw new AppError("WRITE_CONFIRMATION_FAILED", "删除后仍存在退款或报销关联");
       }
     }

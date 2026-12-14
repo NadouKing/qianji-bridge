@@ -133,7 +133,7 @@ export async function runCli(argv: string[]) {
 }
 
 if (import.meta.main) {
-  runCli(process.argv.slice(2)).catch(error => {
+  await runCli(process.argv.slice(2)).catch(error => {
     console.error(JSON.stringify({ error: toErrorPayload(error) }));
     process.exitCode = 1;
   });
