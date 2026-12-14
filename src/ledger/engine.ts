@@ -161,13 +161,13 @@ export class LedgerEngine {
     changesApplied: number;
     deletesApplied: number;
   }> {
-    return this.withSession(async (session) => {
+    return this.store.exclusive(() => this.withSession(async (session) => {
       const result = await this.pullBills(session, options.full === true);
       if (options.refreshCatalogs !== false) {
         this.store.invalidateCatalog();
       }
       return result;
-    });
+    }));
   }
 
   /** 一次读取账本、资产、分类、标签与周期任务目录。 */
@@ -858,50 +858,52 @@ export class LedgerEngine {
     action: (session: SessionAuth) => Promise<T>,
   ): Promise<T & { requestId: string; replayed?: boolean }> {
     if (!requestId?.trim()) throw new AppError("REQUEST_ID_REQUIRED", "写入必须提供非空 requestId");
-    const now = () => Math.floor(this.now() / 1000);
-    const { confirmReimbursementUpgrade, ...params } = args;
-    const resume = tool === "reimburse_bills" && confirmReimbursementUpgrade === true;
-    const argsHash = fingerprint({ tool, args: params });
-    const existing = this.store.getReceipt(requestId);
-    if (existing) {
-      if (existing.tool !== tool || existing.argsHash !== argsHash) {
-        throw new AppError("REQUEST_ID_CONFLICT", `requestId ${requestId} 已被不同参数占用`);
+    return this.store.exclusive(async () => {
+      const now = () => Math.floor(this.now() / 1000);
+      const { confirmReimbursementUpgrade, ...params } = args;
+      const resume = tool === "reimburse_bills" && confirmReimbursementUpgrade === true;
+      const argsHash = fingerprint({ tool, args: params });
+      const existing = this.store.getReceipt(requestId);
+      if (existing) {
+        if (existing.tool !== tool || existing.argsHash !== argsHash) {
+          throw new AppError("REQUEST_ID_CONFLICT", `requestId ${requestId} 已被不同参数占用`);
+        }
+        if (existing.state === "confirmed" && existing.resultJson) {
+          return { ...(JSON.parse(existing.resultJson) as T), requestId, replayed: true };
+        }
+        if (existing.state === "awaitingConfirmation") {
+          if (!resume) throw new AppError("QIANJI_REIMBURSEMENT_UPGRADE_REQUIRED", "请先确认报销升级");
+        } else {
+          throw new AppError("OPERATION_UNCERTAIN", `请求 ${requestId} 当前状态为 ${existing.state}，请先核查实际账目`);
+        }
       }
-      if (existing.state === "confirmed" && existing.resultJson) {
-        return { ...(JSON.parse(existing.resultJson) as T), requestId, replayed: true };
-      }
-      if (existing.state === "awaitingConfirmation") {
-        if (!resume) throw new AppError("QIANJI_REIMBURSEMENT_UPGRADE_REQUIRED", "请先确认报销升级");
-      } else {
-        throw new AppError("OPERATION_UNCERTAIN", `请求 ${requestId} 当前状态为 ${existing.state}，请先核查实际账目`);
-      }
-    }
 
-    // 仅只读同步允许自动续期。校验后直接从同一份快照构建写入，禁止重放 action。
-    const session = await this.withSession(async (auth) => {
-      await this.pullBills(auth, false);
-      return auth;
-    });
-    for (const item of expectedBills ?? []) {
-      const row = this.store.getBill(normalizeBillId(item.billId));
-      if (!row || billFingerprint(toPublicBill(cachedRawBill(row))) !== item.hash) {
-        throw new AppError("BILL_CHANGED", `账单 ${item.billId} 已变化或不存在，请刷新重新核对`);
+      // 仅只读同步允许自动续期。校验后直接从同一份快照构建写入，禁止重放 action。
+      const session = await this.withSession(async (auth) => {
+        await this.pullBills(auth, false);
+        return auth;
+      });
+      for (const item of expectedBills ?? []) {
+        const row = this.store.getBill(normalizeBillId(item.billId));
+        if (!row || billFingerprint(toPublicBill(cachedRawBill(row))) !== item.hash) {
+          throw new AppError("BILL_CHANGED", `账单 ${item.billId} 已变化或不存在，请刷新重新核对`);
+        }
       }
-    }
-    if (!this.store.claimReceipt(requestId, tool, argsHash, now(), resume)) {
-      throw new AppError("OPERATION_UNCERTAIN", "并发请求已占用该 requestId，请查询原回执");
-    }
-    try {
-      const result = await action(session);
-      this.store.finishReceipt(requestId, "confirmed", result, now());
-      return { ...result, requestId };
-    } catch (error) {
-      const payload = toErrorPayload(error);
-      const state = tool === "reimburse_bills" && !resume && payload.code === "QIANJI_REIMBURSEMENT_UPGRADE_REQUIRED"
-        ? "awaitingConfirmation" : "uncertain";
-      this.store.finishReceipt(requestId, state, payload, now());
-      throw error;
-    }
+      if (!this.store.claimReceipt(requestId, tool, argsHash, now(), resume)) {
+        throw new AppError("OPERATION_UNCERTAIN", "并发请求已占用该 requestId，请查询原回执");
+      }
+      try {
+        const result = await action(session);
+        this.store.finishReceipt(requestId, "confirmed", result, now());
+        return { ...result, requestId };
+      } catch (error) {
+        const payload = toErrorPayload(error);
+        const state = tool === "reimburse_bills" && !resume && payload.code === "QIANJI_REIMBURSEMENT_UPGRADE_REQUIRED"
+          ? "awaitingConfirmation" : "uncertain";
+        this.store.finishReceipt(requestId, state, payload, now());
+        throw error;
+      }
+    });
   }
 
   private async readBack(session: SessionAuth) {

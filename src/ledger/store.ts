@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { Database } from "bun:sqlite";
+import { AppError } from "../core/errors.ts";
 
 export interface StoredSession {
   uid: string;
@@ -48,6 +49,7 @@ export interface CatalogEntry {
 /** 单用户本地 SQLite 存储：管理登录态、同步游标、账单缓存、目录快照与幂等回执。 */
 export class LedgerStore {
   private readonly db: Database;
+  private lock?: Database;
 
   constructor(path: string) {
     if (path !== ":memory:") {
@@ -107,7 +109,27 @@ export class LedgerStore {
     }
   }
 
+  // 独立 SQLite 文件只持有进程锁，主库回执仍可立即提交。进程退出后系统自动释放锁。
+  async exclusive<T>(work: () => Promise<T>): Promise<T> {
+    const path = this.db.filename;
+    const lock = this.lock ??= new Database(path === ":memory:" ? path : path + ".lock.db", { create: true });
+    const busy = new AppError("LEDGER_BUSY", "该账本正在同步或写入，请稍后刷新并核对回执");
+    if (lock.inTransaction) throw busy;
+    try {
+      lock.exec("BEGIN IMMEDIATE");
+    } catch (error) {
+      if ((error as { code?: string }).code === "SQLITE_BUSY") throw busy;
+      throw error;
+    }
+    try {
+      return await work();
+    } finally {
+      lock.exec("ROLLBACK");
+    }
+  }
+
   close(): void {
+    this.lock?.close();
     this.db.close();
   }
 

@@ -34,3 +34,27 @@ test("reconcile includes the oldest matching bill beyond the interactive page li
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a second CLI process cannot sync while a writer owns the database", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cli-lock-"));
+  const db = join(dir, "ledger.db");
+  const owner = new LedgerStore(db);
+  try {
+    const check = () => {
+      const proc = Bun.spawnSync([process.execPath, "-e", `
+        import { LedgerStore } from "./src/ledger/store.ts";
+        const other = new LedgerStore(process.env.TEST_DB);
+        try { await other.exclusive(async () => console.log("ok")); }
+        catch (e) { console.log(e.code); }
+        finally { other.close(); }
+      `], { env: { ...process.env, TEST_DB: db } });
+      assert.equal(proc.exitCode, 0, proc.stderr.toString());
+      return proc.stdout.toString().trim();
+    };
+    await owner.exclusive(async () => assert.equal(check(), "LEDGER_BUSY"));
+    assert.equal(check(), "ok");
+  } finally {
+    owner.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 20000);

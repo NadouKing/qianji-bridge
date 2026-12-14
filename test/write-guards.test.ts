@@ -214,3 +214,16 @@ test("deleting a refund cannot be confirmed with a dangling link on the source b
     engine.store.close();
   }
 });
+
+test("different IDs cannot apply competing patches against the same snapshot", async () => {
+  const { engine, upstream } = fixture();
+  const { bills } = await engine.createBills([expense], { requestId: "source" });
+  const billId = bills[0]!.id;
+  const { fingerprint: hash } = await engine.getBill(billId);
+  const results = await Promise.allSettled([{ remark: "changed" }, { money: 99 }].map((patch, i) =>
+    engine.updateBills([{ billId, patch }], { requestId: "edit-" + i, expectedBills: [{ billId, hash }] })));
+  assert.equal(upstream.getStats().syncCalls, 2);
+  assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+  assert.ok(results.some(r => r.status === "rejected" && r.reason.code === "LEDGER_BUSY"));
+  engine.store.close();
+});
