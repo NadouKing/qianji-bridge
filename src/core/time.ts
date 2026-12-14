@@ -1,4 +1,3 @@
-import { Temporal } from "@js-temporal/polyfill";
 import { AppError } from "./errors.ts";
 
 export const DEFAULT_TIME_ZONE = "Asia/Shanghai";
@@ -35,11 +34,4 @@ export function parseDayBoundary(dateText: string, endOfDay = false, zone = DEFA
   } catch {
     throw new AppError("INVALID_DATE", `无效日期：${dateText}`);
   }
-}
-
-export function localSecond(year: number, month: number, day: number, zone = DEFAULT_TIME_ZONE): number {
-  const date = Temporal.PlainDate.from({ year, month: 1, day: 1 })
-    .add({ months: month - 1 })
-    .add({ days: day - 1 });
-  return date.toZonedDateTime(zone).epochMilliseconds / 1000;
 }

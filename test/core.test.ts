@@ -52,6 +52,17 @@ describe("core primitives", () => {
     assert.throws(() => parseDayBoundary("2026-02-30"), /无效日期/);
   });
 
+  test("calendar boundaries round-trip across leap days, Shanghai DST and year changes", () => {
+    for (const day of ["1989-04-16", "1991-09-15", "2000-02-29", "2024-12-31", "2025-01-01"]) {
+      const first = parseDayBoundary(day, false);
+      const end = parseDayBoundary(day, true);
+      assert.equal(localDateTime(first), day + " 00:00:00");
+      assert.equal(localDateTime(end), day + " 23:59:59");
+      assert.notEqual(localDate(end + 1), day);
+      assert.notEqual(localDate(first - 1), day);
+    }
+  });
+
   test("fingerprint is key-order independent", () => {
     assert.equal(fingerprint({ b: 2, a: { y: 1, x: 0 } }), fingerprint({ a: { x: 0, y: 1 }, b: 2 }));
   });

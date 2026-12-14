@@ -27,11 +27,15 @@ test("desktop CLI lifecycle with in-memory upstream", async () => {
     credentials: () => ({ account: "tester", password: "test-only" }),
   });
   const write = (name: string, data: object) => execute(["write", name], engine, async () => JSON.stringify(data));
-  const locks = async (...ids: string[]) => Promise.all(ids.map(async billId => {
-    const detail = await execute(["bill", billId, "--refresh"], engine);
-    assert.ok("fingerprint" in detail);
-    return { billId, hash: detail.fingerprint };
-  }));
+  const locks = async (...ids: string[]) => {
+    const detail = await execute(["bill", ...ids, "--refresh"], engine);
+    if ("fingerprint" in detail) return [{ billId: ids[0], hash: detail.fingerprint }];
+    assert.ok("results" in detail);
+    return detail.results.map(({ billId, fingerprint }) => {
+      assert.ok(fingerprint);
+      return { billId, hash: fingerprint };
+    });
+  };
   try {
     const ctx = await execute(["context", "--balances"], engine);
     assert.ok("books" in ctx && ctx.books.length === 1);

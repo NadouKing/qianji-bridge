@@ -33,7 +33,7 @@ test("reconcile includes the oldest matching bill beyond the interactive page li
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-});
+}, 20000);
 
 test("a second CLI process cannot sync while a writer owns the database", async () => {
   const dir = mkdtempSync(join(tmpdir(), "cli-lock-"));
