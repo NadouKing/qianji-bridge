@@ -11,7 +11,7 @@
 src/
 ├── core/        协议与基础内核（HTTP 签名、64 位长整无损 JSON、十进制金额、Asia/Shanghai、附件直读与上传）
 ├── ledger/      单用户 SQLite 同步缓存 + 幂等回执 + 指纹锁 + 写后自动回读核验
-├── statement/   纯 TS 本地账单解析（微信 XLSX / 支付宝 CSV & ZipCrypto 加密 ZIP 内存解密）+ 预对账
+├── statement/   微信 XLSX、支付宝 CSV / 加密 ZIP 的解析、去重、对账与方案核验
 ├── cli.ts       查询、对账、回执与命令入口
 └── writes.ts    授权写入的参数校验、JSON Schema 与分发
 ```
@@ -32,9 +32,15 @@ bun run cli context --balances
 bun run cli bills --from 2026-01-01 --through 2026-01-31
 ```
 
-旧的 `bun run mcp` 入口已移除。将桌面 Agent 改为在本仓库执行 `bun run cli`，原数据库和历史回执留在原处。授权变更前运行 `bun run cli schema <操作名>` 查看参数。写入请求只从标准输入读取。
+## 从流水到记账
 
-本地 SQLite 缓存与回执默认保存在 `~/.local/share/qianji-bridge/ledger.db`（可通过 `QIANJI_DB_PATH` 自定义，禁止放在 Git 目录内）。
+1. 用 `reconcile` 对照已有账目，查看每条流水的去向。加 `--save` 可在本机保存清单，后续用 `review` 找回。
+2. 逐笔判断用途，按 `schema plan` 把分类和备注从标准输入交给 `plan`。检查合计、原始行和未决事项。
+3. 用户授权后用 `apply` 执行指定方案，最后用 `verify` 检查实际账目和后续改动。
+
+方案只处理已确认账户的人民币普通支出。转账、退款、报销、修改等单独用 `schema OPERATION` 和 `write OPERATION`。详见[命令手册](docs/tools.md)。
+
+本地 SQLite 缓存、清单、方案与回执默认保存在 `~/.local/share/qianji-bridge/ledger.db`（可通过 `QIANJI_DB_PATH` 自定义，禁止放在 Git 目录内）。
 
 ## 文档导航
 

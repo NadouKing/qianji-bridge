@@ -6,6 +6,7 @@ import {
   billExtra, billFingerprint, cachedRawBill, refundRelationshipMap,
   reimbursementRelationshipMap, toPublicBill, type PublicBill,
 } from "./mapper.ts";
+import { selectBills } from "./query.ts";
 import type { LedgerStore } from "./store.ts";
 import type { LedgerSync } from "./sync.ts";
 
@@ -14,6 +15,17 @@ export const isReimbursementBillType = (type: number) => type === 15 || type ===
 export interface ExpectedBill {
   billId: string;
   hash: string;
+}
+
+export interface StatementGuard {
+  evidence: { bookId: string; startTime?: number; endTime?: number };
+  ledgerHash: string;
+  sources: string[];
+}
+
+export function operationHash(tool: string, args: Record<string, unknown>, guard?: StatementGuard) {
+  const { confirmReimbursementUpgrade: _confirmation, ...params } = args;
+  return fingerprint({ tool, args: params, ...(guard ? { guard } : {}) });
 }
 
 export interface WriteOptions {
@@ -76,13 +88,13 @@ export class LedgerWriter {
     args: Record<string, unknown>,
     expectedBills: ExpectedBill[] | undefined,
     action: (session: SessionAuth) => Promise<T>,
+    guard?: StatementGuard,
   ): Promise<T & { requestId: string; replayed?: boolean }> {
     if (!requestId?.trim()) throw new AppError("REQUEST_ID_REQUIRED", "写入必须提供非空 requestId");
     return this.store.exclusive(async () => {
       const now = () => Math.floor(this.syncer.now() / 1000);
-      const { confirmReimbursementUpgrade, ...params } = args;
-      const resume = tool === "reimburse_bills" && confirmReimbursementUpgrade === true;
-      const argsHash = fingerprint({ tool, args: params });
+      const resume = tool === "reimburse_bills" && args.confirmReimbursementUpgrade === true;
+      const argsHash = operationHash(tool, args, guard);
       const existing = this.store.getReceipt(requestId);
       if (existing) {
         if (existing.tool !== tool || existing.argsHash !== argsHash) {
@@ -106,7 +118,11 @@ export class LedgerWriter {
           throw new AppError("BILL_CHANGED", `账单 ${item.billId} 已变化或不存在，请刷新重新核对`);
         }
       }
-      if (!this.store.claimReceipt(requestId, tool, argsHash, now(), resume)) {
+      // 锁内以刚同步的快照检查新增、删除和修改，避免预览后另一个客户端已记账。
+      if (guard && fingerprint(selectBills(this.store, guard.evidence)) !== guard.ledgerHash) {
+        throw new AppError("REVIEW_STALE", "核对范围内账目已变化，请重新核对");
+      }
+      if (!this.store.claimReceipt(requestId, tool, argsHash, now(), resume, guard?.sources)) {
         throw new AppError("OPERATION_UNCERTAIN", "并发请求已占用该 requestId，请查询原回执");
       }
       try {

@@ -6,7 +6,8 @@ import { normalizeAssetId } from "./core/ids.ts";
 import { LedgerEngine } from "./ledger/engine.ts";
 import { LedgerStore } from "./ledger/store.ts";
 import { parseStatementFile } from "./statement/parser.ts";
-import { reconcileRecords } from "./statement/reconcile.ts";
+import { apply, plan, planSchema, reconcile, show, verify } from "./statement/plan.ts";
+import { parseDayBoundary } from "./core/time.ts";
 import { schema, write } from "./writes.ts";
 
 const HELP = `钱迹桌面记账 · bun run cli <命令>
@@ -19,9 +20,13 @@ const HELP = `钱迹桌面记账 · bun run cli <命令>
   bill ID [ID ...] [--image N] [--refresh]
   parse FILE [--password-env ENV]
   reconcile --file FILE [--file FILE ...] --book ID [--from YYYY-MM-DD] [--through YYYY-MM-DD]
-            [--account 付款方式片段=资产ID] [--alias 商户片段=备注] [--password-env ENV]
+            [--account 付款方式片段=资产ID] [--alias 商户片段=备注] [--password-env ENV] [--save]
+  review [ID]            查看近期清单，或按 ID 恢复清单和方案
+  plan REVIEW_ID         从标准输入读取分类决定，保存方案，不写钱迹
+  apply PLAN_ID --confirm  经授权后执行该方案中的普通支出
+  verify PLAN_ID         刷新后核对实际账目、差异和待确认项
   status REQUEST_ID
-  schema [OPERATION]
+  schema [OPERATION|plan]
   write OPERATION   仅从标准输入接收一份授权后的 JSON，请先查询 schema
 凭据 QIANJI_ACCOUNT、QIANJI_PASSWORD，解压码 BILL_ZIP_PASSWORD。切勿将密码写入参数。`;
 
@@ -59,6 +64,11 @@ export async function execute(argv: string[], engine: LedgerEngine, input = () =
     }
     return result;
   };
+  async function readJson(): Promise<unknown> {
+    const raw = await input();
+    try { return JSON.parse(raw); }
+    catch { throw new AppError("INVALID_INPUT", "标准输入必须是一份合法 JSON"); }
+  }
   switch (cmd) {
     case "sync":
       return engine.sync({ full: options({ full: flag }).values.full });
@@ -87,27 +97,32 @@ export async function execute(argv: string[], engine: LedgerEngine, input = () =
       return engine.getBills(ids, { refresh: v.refresh });
     }
     case "reconcile": {
-      const { values: v } = options({ ...range, ...zip, file: many, account: many, alias: many });
+      const { values: v } = options({ ...range, ...zip, file: many, account: many, alias: many, save: flag });
       if (!v.book || !v.file?.length) throw new AppError("INVALID_INPUT", "需要 --book 和 --file");
       const accounts = v.account?.map(pair).map(([contains, id]) => ({ contains, assetId: normalizeAssetId(id, true) }));
       const aliases = v.alias?.map(pair).map(([source, target]) => ({ source, target }));
       const parsed = await Promise.all(v.file.map(f => parseStatementFile(f, { passwordEnv: v["password-env"] })));
-      const records = parsed.flatMap(p => p.records).filter(r => {
-        const day = r.dateTime.slice(0, 10);
-        return (!v.from || day >= v.from) && (!v.through || day <= v.through);
-      });
-      const bills = await engine.matchingBills({ bookId: v.book, startDate: v.from, endDate: v.through, refresh: true });
-      return { ledgerBillCount: bills.length, inRangeCount: records.length, ...reconcileRecords(records, bills, { accounts, aliases }) };
+      return reconcile(engine, parsed, {
+        bookId: v.book,
+        startTime: v.from === undefined ? undefined : parseDayBoundary(v.from, false),
+        endTime: v.through === undefined ? undefined : parseDayBoundary(v.through, true),
+      }, { accounts, aliases }, v.save);
+    }
+    case "review":
+      return show(engine, options({}, 0, 1).positionals[0]);
+    case "plan":
+      return plan(engine, options({}, 1).positionals[0], await readJson());
+    case "verify":
+      return verify(engine, options({}, 1).positionals[0]);
+    case "apply": {
+      const { positionals, values } = options({ confirm: flag }, 1);
+      return apply(engine, positionals[0], values.confirm === true);
     }
     case "status":
       return engine.getOperationStatus(options({}, 1).positionals[0]);
     case "write": {
       const op = options({}, 1).positionals[0];
-      const raw = await input();
-      let data: unknown;
-      try { data = JSON.parse(raw); }
-      catch { throw new AppError("INVALID_INPUT", "标准输入必须是一份合法 JSON"); }
-      return write(engine, op, data);
+      return write(engine, op, await readJson());
     }
     default:
       throw new AppError("INVALID_INPUT", "未知命令，请查阅 --help");
@@ -117,7 +132,7 @@ export async function execute(argv: string[], engine: LedgerEngine, input = () =
 export async function runCli(argv: string[]) {
   const [cmd, ...args] = argv;
   if (!cmd || ["--help", "-h", "help"].includes(cmd)) return console.log(HELP);
-  if (cmd === "schema" && args.length <= 1) return console.log(JSON.stringify(schema(args[0])));
+  if (cmd === "schema" && args.length <= 1) return console.log(JSON.stringify(args[0] === "plan" ? planSchema() : schema(args[0])));
   if (cmd === "parse") {
     const { values, positionals } = parseArgs({ args, options: zip, allowPositionals: true });
     if (positionals.length !== 1) throw new AppError("INVALID_INPUT", "请提供一个账单文件");

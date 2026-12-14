@@ -27,7 +27,7 @@ import {
 } from "./mapper.ts";
 import { LedgerReader } from "./query.ts";
 import { GLOBAL_BOOK_ID } from "./sync.ts";
-import { isReimbursementBillType, LedgerWriter, type WriteOptions } from "./write.ts";
+import { isReimbursementBillType, LedgerWriter, type StatementGuard, type WriteOptions } from "./write.ts";
 
 export type { QueryBillsFilter } from "./query.ts";
 export type { Credentials, EngineOptions } from "./sync.ts";
@@ -101,7 +101,7 @@ export class LedgerEngine extends LedgerReader {
   }
 
   /** 创建一笔或多笔普通收支（含待报销支出），写后自动同步回读核验。 */
-  async createBills(inputs: CreateBillInput[], opts: WriteOptions = {}) {
+  async createBills(inputs: CreateBillInput[], opts: WriteOptions & { guard?: StatementGuard } = {}) {
     if (inputs.length === 0) throw new AppError("INVALID_BILLS", "bills 不能为空");
     return this.writer.runWrite(opts.requestId, "create_bills", { bills: inputs }, opts.expectedBills, async (session) => {
       const nowSec = Math.floor(this.syncer.now() / 1000);
@@ -143,7 +143,7 @@ export class LedgerEngine extends LedgerReader {
         });
       }
       return { bills: await this.writer.syncChanges(session, payloads, "create") };
-    });
+    }, opts.guard);
   }
 
   /** 修改一笔或多笔普通收支（支持局部补丁，保留原附件与未修改字段）。 */
