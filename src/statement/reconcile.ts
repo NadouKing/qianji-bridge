@@ -1,3 +1,4 @@
+import { AppError } from "../core/errors.ts";
 import { decimalRound, decimalSubtract, toMinorUnits } from "../core/decimal.ts";
 import { localDateTime } from "../core/time.ts";
 import type { PublicBill } from "../ledger/mapper.ts";
@@ -44,6 +45,7 @@ export interface ReconcileSummary {
   }>;
   needsReview: Array<{
     recordId: string;
+    candidateBillIds?: string[];
     reason: string;
     dateTime: string;
     merchant: string;
@@ -70,164 +72,148 @@ export function reconcileRecords(
   const windowSec = (hints.dateWindowDays ?? 2) * 86_400;
   const spanSec = (hints.aggregateSpanDays ?? 35) * 86_400;
 
-  const resolveAssetId = (method: string): string | null => {
-    if (!method) return null;
-    const hits = new Set(accounts.filter((a) => method.includes(a.contains)).map((a) => a.assetId));
-    return hits.size === 1 ? [...hits][0]! : null;
-  };
-
-  const normalizeName = (merchant: string): string => {
-    for (const a of aliases) {
-      if (merchant === a.source || merchant.includes(a.source)) return a.target;
-    }
-    return merchant;
-  };
-
-  const expenseBills = bills
-    .filter((b) => b.type === 0 || b.type === 5)
-    .map((b) => ({
-      bill: b,
-      netMinor: toMinorUnits(decimalSubtract(b.money, b.discount ?? 0)),
-      used: false,
-    }));
-
   const matched: ReconcileSummary["matched"] = [];
   const needsReview: ReconcileSummary["needsReview"] = [];
+  const suggestedGroups: ReconcileSummary["suggestedGroups"] = [];
   const excludedCountByReason: Record<string, number> = {};
-  const normalCandidates: Array<{ record: StatementRecord; assetId: string | null; merchant: string }> = [];
+  const review = (r: StatementRecord, reason: string, candidateBillIds?: string[]) => {
+    needsReview.push({
+      recordId: r.id, reason, dateTime: r.dateTime, merchant: r.merchant, item: r.item,
+      amount: r.amount, direction: r.direction, status: r.status, paymentMethod: r.paymentMethod,
+      ...(candidateBillIds ? { candidateBillIds } : {}),
+    });
+  };
 
+  const seen = new Set<string>();
+  const groups = new Map<string, { assetId: string; merchant: string; rows: StatementRecord[] }>();
   for (const record of records) {
+    if (seen.has(record.id)) throw new AppError("DUPLICATE_STATEMENT_RECORD", "多个文件存在重复交易记录");
+    seen.add(record.id);
     if (EXCLUDED_STATUS.test(record.status) || record.amountMinor === 0) {
       const reason = record.amountMinor === 0 ? "zero_amount" : "closed_or_failed";
       excludedCountByReason[reason] = (excludedCountByReason[reason] ?? 0) + 1;
       continue;
     }
-    if (
-      record.direction !== "支出" ||
-      REVIEW_KEYWORDS.test(`${record.kind} ${record.status} ${record.merchant} ${record.item}`)
-    ) {
-      needsReview.push({
-        recordId: record.id,
-        reason: record.direction !== "支出" ? `direction:${record.direction}` : "special_transaction",
-        dateTime: record.dateTime,
-        merchant: record.merchant,
-        item: record.item,
-        amount: record.amount,
-        direction: record.direction,
-        status: record.status,
-        paymentMethod: record.paymentMethod,
-      });
+    if (record.direction !== "支出") {
+      review(record, `direction:${record.direction}`);
       continue;
     }
-    normalCandidates.push({
-      record,
-      assetId: resolveAssetId(record.paymentMethod),
-      merchant: normalizeName(record.merchant),
-    });
-  }
-
-  // 1. 单笔精确匹配（同账户、同净额、时间窗口内；优先备注相符）
-  const unmatchedAfterSingle: typeof normalCandidates = [];
-  for (const item of normalCandidates) {
-    const candidates = expenseBills.filter((b) =>
-      !b.used &&
-      b.netMinor === item.record.amountMinor &&
-      Math.abs(b.bill.time - item.record.time) <= windowSec &&
-      (item.assetId === null || b.bill.assetId === item.assetId),
-    );
-    const exactName = candidates.find((c) =>
-      c.bill.remark.includes(item.merchant) || item.merchant.includes(c.bill.remark),
-    );
-    const chosen = exactName ?? (candidates.length === 1 ? candidates[0] : undefined);
-    if (chosen) {
-      chosen.used = true;
-      matched.push({
-        recordIds: [item.record.id],
-        billId: chosen.bill.id,
-        matchType: "single",
-        amount: item.record.amount,
-        billRemark: chosen.bill.remark,
-      });
-    } else {
-      unmatchedAfterSingle.push(item);
+    if (REVIEW_KEYWORDS.test(`${record.kind} ${record.status} ${record.merchant} ${record.item}`)) {
+      review(record, "special_transaction");
+      continue;
     }
+    const cards = new Set(accounts.filter(a => a.contains.trim() && record.paymentMethod.includes(a.contains))
+      .map(a => a.assetId.trim()));
+    const assetId = cards.size === 1 ? cards.values().next().value : undefined;
+    const names = new Set(aliases.filter(a => a.source.trim() && record.merchant.includes(a.source))
+      .map(a => a.target.trim()));
+    const merchant = names.size ? (names.size === 1 && names.values().next().value) : record.merchant.trim();
+    if (!assetId || assetId === "-1" || !merchant) {
+      review(record, !merchant ? "unknown_merchant" : "unknown_account");
+      continue;
+    }
+    const key = JSON.stringify([assetId, merchant]);
+    const group = groups.get(key) ?? { assetId, merchant, rows: [] };
+    group.rows.push(record);
+    groups.set(key, group);
   }
 
-  // 2. 同账户 + 同规范商户的连续合计匹配（跨微信/支付宝同一底卡也可命中）
-  const byGroup = new Map<string, typeof normalCandidates>();
-  for (const item of unmatchedAfterSingle) {
-    const key = `${item.assetId ?? "unknown"}::${item.merchant}`;
-    const list = byGroup.get(key) ?? [];
-    list.push(item);
-    byGroup.set(key, list);
+  // 同卡同净额仅是候选。按分索引，避免每段合计都扫描整本账。
+  type Bucket = { all: PublicBill[]; merchants: Map<string, PublicBill[]> };
+  const byAsset = new Map<string, Map<number, Bucket>>();
+  for (const bill of bills.toSorted((a, b) => a.time - b.time)) {
+    if (!bill.assetId || (bill.type !== 0 && bill.type !== 5)) continue;
+    const index = byAsset.get(bill.assetId) ?? new Map<number, Bucket>();
+    const minor = toMinorUnits(decimalSubtract(bill.money, bill.discount ?? 0));
+    const bucket = index.get(minor) ?? { all: [], merchants: new Map<string, PublicBill[]>() };
+    const name = bill.remark.trim();
+    const sameName = bucket.merchants.get(name) ?? [];
+    sameName.push(bill);
+    bucket.merchants.set(name, sameName);
+    bucket.all.push(bill);
+    index.set(minor, bucket);
+    byAsset.set(bill.assetId, index);
   }
 
-  const matchedRecordIds = new Set<string>();
-  for (const items of byGroup.values()) {
-    items.sort((a, b) => a.record.time - b.record.time);
-    for (let start = 0; start < items.length; start++) {
-      if (matchedRecordIds.has(items[start]!.record.id)) continue;
-      let sumMinor = 0;
-      for (let end = start; end < Math.min(items.length, start + 100); end++) {
-        if (matchedRecordIds.has(items[end]!.record.id)) break;
-        if (items[end]!.record.time - items[start]!.record.time > spanSec) break;
-        sumMinor += items[end]!.record.amountMinor;
-        if (end === start) continue;
-        const last = items[end]!;
-        const billMatch = expenseBills.find((b) =>
-          !b.used &&
-          b.netMinor === sumMinor &&
-          Math.abs(b.bill.time - last.record.time) <= windowSec &&
-          (last.assetId === null || b.bill.assetId === last.assetId) &&
-          (b.bill.remark.includes(last.merchant) || last.merchant.includes(b.bill.remark)),
-        );
-        if (billMatch) {
-          billMatch.used = true;
-          const slice = items.slice(start, end + 1);
-          for (const s of slice) matchedRecordIds.add(s.record.id);
-          matched.push({
-            recordIds: slice.map((s) => s.record.id),
-            billId: billMatch.bill.id,
-            matchType: "aggregate",
-            amount: decimalRound(sumMinor / 100, 2),
-            billRemark: billMatch.bill.remark,
-          });
-          break;
+  // 二分定位时间窗，最多展示 5 个候选。判定唯一性只需要区分 0、1、多笔。
+  function nearby(list: PublicBill[], time: number) {
+    let lo = 0, hi = list.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (list[mid]!.time < time - windowSec) lo = mid + 1;
+      else hi = mid;
+    }
+    return list.slice(lo, lo + 5).filter(b => b.time <= time + windowSec);
+  }
+
+  for (const { assetId, merchant, rows } of groups.values()) {
+    rows.sort((a, b) => a.time - b.time || a.id.localeCompare(b.id));
+    const index = byAsset.get(assetId);
+    // 先枚举单笔和连续合计，再确认双向唯一的对应，避免先遇到的记录抢占账单。
+    type Claim = { candidates: PublicBill[]; start: number; end: number; ambiguous: boolean };
+    const byAmount = new Map<number, Claim>();
+    const byRow = new Map<number, Claim>();
+    const weak = new Map<number, PublicBill[]>();
+    for (let end = 0; index && end < rows.length; end++) {
+      let sum = 0;
+      const time = rows[end]!.time;
+      for (let start = end; start >= Math.max(0, end - 99); start--) {
+        if (time - rows[start]!.time > spanSec) break;
+        sum += rows[start]!.amountMinor;
+        const bucket = index.get(sum);
+        if (!bucket) continue;
+        const candidates = nearby(bucket.merchants.get(merchant) ?? [], time);
+        if (!candidates.length) {
+          if (start === end) weak.set(end, nearby(bucket.all, time));
+          continue;
+        }
+        const claim = { candidates, start, end, ambiguous: candidates.length > 1 };
+        // 窗口按结束时间递增。同额的首个候选还落在前一窗口时，两组争用同一笔账。
+        const prior = byAmount.get(sum);
+        if (prior && candidates[0]!.time <= rows[prior.end]!.time + windowSec) {
+          prior.ambiguous = claim.ambiguous = true;
+        }
+        byAmount.set(sum, claim);
+        for (let i = start; i <= end; i++) {
+          const previous = byRow.get(i);
+          if (previous) previous.ambiguous = claim.ambiguous = true;
+          byRow.set(i, claim);
         }
       }
     }
+    const draft: StatementRecord[] = [];
+    rows.forEach((row, i) => {
+      const claim = byRow.get(i);
+      if (!claim) {
+        const other = weak.get(i);
+        if (other?.length) review(row, "remark_mismatch", other.map(b => b.id));
+        else draft.push(row);
+      } else if (claim.ambiguous) {
+        review(row, "ambiguous_match", claim.candidates.map(b => b.id));
+      } else if (i === claim.start) {
+        const { start, end } = claim;
+        const bill = claim.candidates[0]!;
+        matched.push({
+          recordIds: rows.slice(start, end + 1).map(r => r.id),
+          billId: bill.id, matchType: start === end ? "single" : "aggregate",
+          amount: decimalSubtract(bill.money, bill.discount ?? 0), billRemark: bill.remark,
+        });
+      }
+    });
+
+    const last = draft.at(-1);
+    if (last) {
+      suggestedGroups.push({
+        merchant, assetId, recordCount: draft.length,
+        totalAmount: decimalRound(draft.reduce((s, r) => s + r.amountMinor, 0) / 100, 2),
+        lastTime: last.time, lastDateTime: localDateTime(last.time),
+        recordIds: draft.map(r => r.id),
+        items: [...new Set(draft.map(r => r.item).filter(Boolean))].slice(0, 5),
+      });
+    }
   }
-
-  // 3. 剩余未匹配项按 (规范备注, 底层支付账户) 预归组，给出建议合并草稿
-  const draftGroups = new Map<string, typeof normalCandidates>();
-  let unmatchedCount = 0;
-  for (const item of unmatchedAfterSingle) {
-    if (matchedRecordIds.has(item.record.id)) continue;
-    unmatchedCount++;
-    const key = `${item.assetId ?? "unknown"}::${item.merchant}`;
-    const list = draftGroups.get(key) ?? [];
-    list.push(item);
-    draftGroups.set(key, list);
-  }
-
-  const suggestedGroups = [...draftGroups.values()]
-    .map((group) => {
-      group.sort((a, b) => a.record.time - b.record.time);
-      const totalMinor = group.reduce((s, g) => s + g.record.amountMinor, 0);
-      const last = group[group.length - 1]!;
-      return {
-        merchant: last.merchant,
-        assetId: last.assetId,
-        recordCount: group.length,
-        totalAmount: decimalRound(totalMinor / 100, 2),
-        lastTime: last.record.time,
-        lastDateTime: localDateTime(last.record.time),
-        recordIds: group.map((g) => g.record.id),
-        items: [...new Set(group.map((g) => g.record.item).filter(Boolean))].slice(0, 5),
-      };
-    })
-    .sort((a, b) => b.lastTime - a.lastTime);
-
+  suggestedGroups.sort((a, b) => b.lastTime - a.lastTime);
+  const unmatchedCount = suggestedGroups.reduce((n, group) => n + group.recordCount, 0);
   const excludedCount = Object.values(excludedCountByReason).reduce((s, n) => s + n, 0);
   return {
     matchedCount: matched.reduce((s, m) => s + m.recordIds.length, 0),
