@@ -1,0 +1,36 @@
+import assert from "node:assert/strict";
+import { test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { LedgerStore } from "../src/ledger/store.ts";
+
+test("reconcile includes the oldest matching bill beyond the interactive page limit", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cli-reconcile-"));
+  try {
+    const db = join(dir, "ledger.db");
+    const file = join(dir, "fixture.csv");
+    writeFileSync(file, [
+      "交易时间,交易分类,交易对方,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号",
+      "2026-01-05 10:00:00,超市,甲店,面包,支出,8.00,卡A,交易成功,o1",
+    ].join("\r\n"));
+    const store = new LedgerStore(db);
+    const time = Date.parse("2026-01-05T10:00:00+08:00") / 1000;
+    store.upsertBills(Array.from({ length: 2001 }, (_, i) => ({
+      id: String(i+1), time: time+i, bookid: "1", type: 0, assetid: "102",
+      money: i ? 20 : 8, remark: i ? "丙店" : "甲店",
+    })));
+    store.close();
+    const proc = Bun.spawnSync([process.execPath, "-e", `
+      import { runCli } from "./src/cli.ts";
+      import { createMockUpstream } from "./test/mock-upstream.ts";
+      globalThis.fetch = createMockUpstream().fetchImpl;
+      await runCli(["reconcile", "--file", process.env.CSV, "--book", "1", "--account", "卡A=102",
+        "--from", "2026-01-05", "--through", "2026-01-05"]);
+    `], { env: { ...process.env, QIANJI_DB_PATH: db, CSV: file, QIANJI_ACCOUNT: "test", QIANJI_PASSWORD: "test" } });
+    assert.equal(proc.exitCode, 0, proc.stderr.toString());
+    assert.equal(JSON.parse(proc.stdout.toString()).matched[0]?.billId, "1");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

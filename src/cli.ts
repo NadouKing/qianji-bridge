@@ -1,121 +1,140 @@
-import { toErrorPayload } from "./core/errors.ts";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
+import { AppError, toErrorPayload } from "./core/errors.ts";
+import { normalizeAssetId } from "./core/ids.ts";
 import { LedgerEngine } from "./ledger/engine.ts";
 import { LedgerStore } from "./ledger/store.ts";
-import { defaultDbPath, startStdioMcp } from "./mcp.ts";
 import { parseStatementFile } from "./statement/parser.ts";
 import { reconcileRecords } from "./statement/reconcile.ts";
+import { schema, write } from "./writes.ts";
 
-const HELP = `qianji-bridge v2（本机单用户 AI 记账桥接）
+const HELP = `钱迹桌面记账 · bun run cli <命令>
+  sync [--full]
+  context [--book ID] [--balances] [--hidden] [--refresh]
+  bills [--book ID] [--from YYYY-MM-DD] [--through YYYY-MM-DD] [--keyword TEXT]
+        [--start-time SEC] [--end-time SEC] [--type N] [--asset ID] [--category ID]
+        [--tag ID] [--min N] [--max N] [--sort timeDesc|timeAsc|moneyDesc|moneyAsc]
+        [--limit 1..2000] [--offset N] [--refresh]
+  bill ID [ID ...] [--image N] [--refresh]
+  parse FILE [--password-env ENV]
+  reconcile --file FILE [--file FILE ...] --book ID [--from YYYY-MM-DD] [--through YYYY-MM-DD]
+            [--account 付款方式片段=资产ID] [--alias 商户片段=备注] [--password-env ENV]
+  status REQUEST_ID
+  schema [OPERATION]
+  write OPERATION   仅从标准输入接收一份授权后的 JSON，请先查询 schema
+凭据 QIANJI_ACCOUNT、QIANJI_PASSWORD，解压码 BILL_ZIP_PASSWORD。切勿将密码写入参数。`;
 
-用法：
-  bun run mcp                                   启动 Stdio MCP 服务
-  bun run cli sync [--full]                     同步钱迹账单与目录
-  bun run cli context [--book ID] [--balances] [--refresh]
-  bun run cli bills [--book ID] [--from YYYY-MM-DD] [--through YYYY-MM-DD] [--keyword TEXT] [--limit N] [--refresh]
-  bun run cli bill <billId> [--refresh]         查看单笔详情与指纹
-  bun run cli parse <file> [--password-env ENV] 纯内存解析微信 .xlsx / 支付宝 .csv / 加密 .zip
-  bun run cli reconcile --file <file> [--file <file2>] --book ID --from YYYY-MM-DD --through YYYY-MM-DD [--password-env ENV]
+const flag = { type: "boolean" } as const;
+const value = { type: "string" } as const;
+const many = { ...value, multiple: true } as const;
+const range = { book: value, from: value, through: value };
+const zip = { "password-env": value };
 
-环境变量：
-  QIANJI_ACCOUNT / QIANJI_PASSWORD   钱迹登录凭据（仅本地使用）
-  QIANJI_DB_PATH                     本地 SQLite 缓存与回执路径（默认 ~/.local/share/qianji-bridge/ledger.db）
-  BILL_ZIP_PASSWORD                  加密支付宝 ZIP 默认解压码（禁止直接传入命令行参数）`;
-
-function parseArgs(argv: string[]) {
-  const flags = new Map<string, string[]>();
-  const positional: string[] = [];
-  const boolFlags = new Set(["full", "balances", "refresh", "hidden", "help"]);
-  for (let i = 0; i < argv.length; i++) {
-    const token = argv[i]!;
-    if (!token.startsWith("--")) {
-      positional.push(token);
-      continue;
-    }
-    const key = token.slice(2);
-    if (boolFlags.has(key)) {
-      flags.set(key, ["true"]);
-      continue;
-    }
-    const val = argv[++i];
-    if (!val || val.startsWith("--")) throw new Error(`选项 --${key} 缺少参数值`);
-    flags.set(key, [...(flags.get(key) ?? []), val]);
-  }
-  const get = (k: string) => flags.get(k)?.[0];
-  const getAll = (k: string) => flags.get(k) ?? [];
-  const has = (k: string) => flags.has(k);
-  return { positional, get, getAll, has };
+function numberArg(s?: string, min = 0, max = Number.MAX_SAFE_INTEGER) {
+  if (s === undefined) return;
+  const n = Number(s);
+  if (!/^\d+$/.test(s) || n < min || n > max) throw new AppError("INVALID_INPUT", "整数参数超出范围");
+  return n;
 }
 
-export async function runCli(argv: string[]): Promise<void> {
-  const cmd = argv[0];
-  if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
-    console.log(HELP);
-    return;
-  }
-  if (cmd === "mcp") {
-    await startStdioMcp();
-    return;
-  }
-  const args = parseArgs(argv.slice(1));
+function amount(s?: string) {
+  if (s === undefined) return;
+  if (!/^\d+(\.\d{1,2})?$/.test(s) || !Number.isFinite(Number(s))) throw new AppError("INVALID_MONEY", "金额格式无效");
+  return Number(s);
+}
 
-  if (cmd === "parse") {
-    const file = args.positional[0];
-    if (!file) throw new Error("请提供账单文件路径（.xlsx / .csv / .zip）");
-    const parsed = await parseStatementFile(file, { passwordEnv: args.get("password-env") });
-    console.log(JSON.stringify(parsed, null, 2));
-    return;
-  }
+function pair(s: string) {
+  const [key, val, extra] = s.split("=").map(v => v.trim());
+  if (!key || !val || extra !== undefined) throw new AppError("INVALID_INPUT", "映射应为 片段=目标");
+  return [key, val] as const;
+}
 
-  const store = new LedgerStore(defaultDbPath());
-  const engine = new LedgerEngine({ store });
-  try {
-    if (cmd === "sync") {
-      console.log(JSON.stringify(await engine.sync({ full: args.has("full") }), null, 2));
-    } else if (cmd === "context") {
-      console.log(JSON.stringify(await engine.getContext({
-        bookId: args.get("book"),
-        includeBalances: args.has("balances"),
-        includeHidden: args.has("hidden"),
-        refresh: args.has("refresh"),
-      }), null, 2));
-    } else if (cmd === "bills") {
-      console.log(JSON.stringify(await engine.queryBills({
-        bookId: args.get("book"),
-        startDate: args.get("from"),
-        endDate: args.get("through"),
-        remarkKeyword: args.get("keyword"),
-        limit: args.get("limit") ? Number(args.get("limit")) : undefined,
-        refresh: args.has("refresh"),
-      }), null, 2));
-    } else if (cmd === "bill") {
-      const id = args.positional[0];
-      if (!id) throw new Error("请提供 billId");
-      console.log(JSON.stringify(await engine.getBill(id, { refresh: args.has("refresh") }), null, 2));
-    } else if (cmd === "reconcile") {
-      const files = args.getAll("file");
-      const bookId = args.get("book");
-      if (!files.length || !bookId) throw new Error("reconcile 需要至少一个 --file 与 --book");
-      const parsed = await Promise.all(files.map((f) => parseStatementFile(f, { passwordEnv: args.get("password-env") })));
-      const from = args.get("from");
-      const through = args.get("through");
-      const records = parsed.flatMap((p) => p.records).filter((r) => {
-        if (from && r.dateTime.slice(0, 10) < from) return false;
-        if (through && r.dateTime.slice(0, 10) > through) return false;
-        return true;
-      });
-      const queried = await engine.queryBills({ bookId, startDate: from, endDate: through, limit: 2000, refresh: true });
-      console.log(JSON.stringify(reconcileRecords(records, queried.bills), null, 2));
-    } else {
-      throw new Error(`未知子命令：${cmd}（使用 --help 查看帮助）`);
+export async function execute(argv: string[], engine: LedgerEngine, input = () => Bun.stdin.text()) {
+  const [cmd, ...args] = argv;
+  const options = <T extends ParseArgsOptionsConfig>(opts: T, min = 0, max = min) => {
+    const result = parseArgs({ args, options: opts, strict: true, allowPositionals: true });
+    if (result.positionals.length < min || result.positionals.length > max) {
+      throw new AppError("INVALID_INPUT", "参数数量错误，请查阅 --help");
     }
+    return result;
+  };
+  switch (cmd) {
+    case "sync":
+      return engine.sync({ full: options({ full: flag }).values.full });
+    case "context": {
+      const { values: v } = options({ book: value, balances: flag, hidden: flag, refresh: flag });
+      return engine.getContext({ bookId: v.book, includeBalances: v.balances, includeHidden: v.hidden, refresh: v.refresh });
+    }
+    case "bills": {
+      const { values: v } = options({ ...range, keyword: value, type: many, category: value, asset: value, tag: many,
+        "start-time": value, "end-time": value, min: value, max: value, sort: value, limit: value, offset: value, refresh: flag });
+      const sort = v.sort;
+      if (sort !== undefined && sort !== "timeDesc" && sort !== "timeAsc" && sort !== "moneyDesc" && sort !== "moneyAsc") {
+        throw new AppError("INVALID_INPUT", "无效排序");
+      }
+      return engine.queryBills({
+        bookId: v.book, startDate: v.from, endDate: v.through, startTime: numberArg(v["start-time"]),
+        endTime: numberArg(v["end-time"]), remarkKeyword: v.keyword, types: v.type?.map(t => numberArg(t)!),
+        assetId: v.asset, categoryId: v.category, tagIds: v.tag, minMoney: amount(v.min), maxMoney: amount(v.max),
+        sort, limit: numberArg(v.limit, 1, 2000), offset: numberArg(v.offset), refresh: v.refresh,
+      });
+    }
+    case "bill": {
+      const { values: v, positionals: ids } = options({ refresh: flag, image: value }, 1, 100);
+      if (ids.length === 1) return engine.getBill(ids[0], { refresh: v.refresh, imageIndex: numberArg(v.image, 1) });
+      if (v.image !== undefined) throw new AppError("INVALID_INPUT", "看图只支持单笔账单");
+      return engine.getBills(ids, { refresh: v.refresh });
+    }
+    case "reconcile": {
+      const { values: v } = options({ ...range, ...zip, file: many, account: many, alias: many });
+      if (!v.book || !v.file?.length) throw new AppError("INVALID_INPUT", "需要 --book 和 --file");
+      const accounts = v.account?.map(pair).map(([contains, id]) => ({ contains, assetId: normalizeAssetId(id, true) }));
+      const aliases = v.alias?.map(pair).map(([source, target]) => ({ source, target }));
+      const parsed = await Promise.all(v.file.map(f => parseStatementFile(f, { passwordEnv: v["password-env"] })));
+      const records = parsed.flatMap(p => p.records).filter(r => {
+        const day = r.dateTime.slice(0, 10);
+        return (!v.from || day >= v.from) && (!v.through || day <= v.through);
+      });
+      const bills = await engine.matchingBills({ bookId: v.book, startDate: v.from, endDate: v.through, refresh: true });
+      return { ledgerBillCount: bills.length, inRangeCount: records.length, ...reconcileRecords(records, bills, { accounts, aliases }) };
+    }
+    case "status":
+      return engine.getOperationStatus(options({}, 1).positionals[0]);
+    case "write": {
+      const op = options({}, 1).positionals[0];
+      const raw = await input();
+      let data: unknown;
+      try { data = JSON.parse(raw); }
+      catch { throw new AppError("INVALID_INPUT", "标准输入必须是一份合法 JSON"); }
+      return write(engine, op, data);
+    }
+    default:
+      throw new AppError("INVALID_INPUT", "未知命令，请查阅 --help");
+  }
+}
+
+export async function runCli(argv: string[]) {
+  const [cmd, ...args] = argv;
+  if (!cmd || ["--help", "-h", "help"].includes(cmd)) return console.log(HELP);
+  if (cmd === "schema" && args.length <= 1) return console.log(JSON.stringify(schema(args[0])));
+  if (cmd === "parse") {
+    const { values, positionals } = parseArgs({ args, options: zip, allowPositionals: true });
+    if (positionals.length !== 1) throw new AppError("INVALID_INPUT", "请提供一个账单文件");
+    return console.log(JSON.stringify(await parseStatementFile(positionals[0], { passwordEnv: values["password-env"] })));
+  }
+  const path = process.env.QIANJI_DB_PATH?.trim() || join(homedir(), ".local", "share", "qianji-bridge", "ledger.db");
+  const store = new LedgerStore(path);
+  try {
+    console.log(JSON.stringify(await execute(argv, new LedgerEngine({ store }))));
   } finally {
     store.close();
   }
 }
 
 if (import.meta.main) {
-  runCli(process.argv.slice(2)).catch((error) => {
+  runCli(process.argv.slice(2)).catch(error => {
     console.error(JSON.stringify({ error: toErrorPayload(error) }));
-    process.exit(1);
+    process.exitCode = 1;
   });
 }

@@ -7,7 +7,6 @@
     "bun": ">=1.4.5"
   },
   "scripts": {
-    "mcp": "bun src/mcp.ts",
     "cli": "bun src/cli.ts",
     "typecheck": "bun run tsc --noEmit",
     "check": "bun scripts/check-repo.ts",
@@ -15,13 +14,10 @@
   },
   "dependencies": {
     "@js-temporal/polyfill": "0.5.1",
-    "@modelcontextprotocol/node": "2.0.0",
-    "@modelcontextprotocol/server": "2.0.0",
     "sharp": "0.35.5",
     "zod": "4.4.3"
   },
   "devDependencies": {
-    "@modelcontextprotocol/client": "2.0.0",
     "@types/bun": "1.4.5",
     "typescript": "7.0.2"
   }
